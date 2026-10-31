@@ -7,9 +7,8 @@
 //! on itself at λ = 0 — natural-parameter continuation cannot pass it, PALC
 //! must round it. That is the test that justifies pseudo-arclength.
 //!
-//! Deferred to M3 (normal forms): the checks that the Brusselator's Hopf
-//! carries l1 = −1/2, is classified supercritical with confidence
-//! `coefficient`, and that the fold carries a = −1.
+//! The normal-form checks (the Brusselator's Hopf carries l1 = −1/2 and is
+//! classified supercritical; the fold carries a = −1) came with M3.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -115,6 +114,11 @@ fn brusselator_branch_and_hopf() {
     close(hopf.normal_form.get_or("omega", 0.0), 1.0, 1e-5, "Hopf frequency ω = 1");
     close(hopf.point.u[0], 1.0, 1e-6, "Hopf point X = 1");
     close(hopf.point.u[1], 2.0, 1e-6, "Hopf point Y = 2");
+    // The coefficient must reach the RECORD, not merely be computable (§6.4 → §10.3).
+    close(hopf.normal_form.get_or("l1", 999.0), -0.5, 1e-3, "the located Hopf carries l1 = −0.5 in its record");
+    assert_eq!(hopf.classification, Classification::Supercritical, "and is classified SUPERCRITICAL rather than left unknown");
+    assert_eq!(hopf.confidence, Confidence::Coefficient, "with confidence \"coefficient\", not \"spectrum\"");
+    assert!(hopf.detail.contains("stable limit cycle"), "and the detail says a stable limit cycle emerges: {}", hopf.detail);
 
     assert_eq!(count(branch, BifurcationKind::Hopf), 1, "exactly one Hopf point on the branch");
     assert_eq!(count(branch, BifurcationKind::Fold), 0, "no fold reported (the Brusselator determinant is A² > 0)");
@@ -160,6 +164,9 @@ fn pseudo_arclength_rounds_the_fold() {
     let fold = first(&branch, BifurcationKind::Fold).expect("the fold was detected");
     close(fold.point.lambda[0], 0.0, 1e-6, "fold located at λ = 0");
     close(fold.point.u[0], 0.0, 1e-4, "fold located at u = 0");
+    // F = λ − u² gives B(q,q) = −2 with q = p = 1, so a = −1.
+    close(fold.normal_form.get_or("a", 0.0), -1.0, 1e-3, "the located fold carries a = −1");
+    assert_eq!(fold.confidence, Confidence::Coefficient, "the fold's classification rests on a coefficient");
 
     assert_eq!(branch.termination, TerminationReason::ParameterBound, "the branch ended at a parameter bound");
 }

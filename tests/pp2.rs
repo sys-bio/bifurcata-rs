@@ -112,3 +112,48 @@ fn coexistence_branch() {
     assert_eq!(bp.len(), 1, "where it meets the fish-only branch");
     close(bp[0], 0.821904345374, 1e-8, "BP at the same p1 as from the fish-only side");
 }
+
+/// M3: switching at the trivial branch's branch point (p1 = 0.6) reaches the
+/// fish-only branch, as AUTO's demo does, and finds its branch point and fold
+/// there to their closed forms. Both children must lie on the fish-only curve
+/// sharks = 0, p1 = p2·f(1 − f)/(1 − e^(−p3·f)) — including the one continued
+/// down through the crossing, where the Delphi version jumped onto the
+/// trivial branch instead.
+#[test]
+fn switching_at_the_trivial_branch_point_reaches_the_fish_only_branch() {
+    let problem = AntimonyProblem::parse(PP2).unwrap();
+    let options = ContinuationOptions { initial_step: 0.01, max_step: 0.02, max_points: 600, parameter_min: 0.0, parameter_max: 1.0, ..Default::default() };
+    let run = EquilibriumRun {
+        problem: &problem,
+        model_name: "pp2".into(),
+        model_source: "pp2.ant".into(),
+        lambda0: problem.parameter_values(),
+        active: problem.parameter_index("p1").unwrap(),
+        u0: vec![0.0, 0.0],
+        direction: 0,
+        options,
+    }
+    .run_switching()
+    .unwrap();
+    assert!(run.switch_failures.is_empty(), "every switch succeeded: {:?}", run.switch_failures);
+    assert_eq!(run.branches.len(), 4, "two trivial branches, then two children of the branch point");
+    for child in &run.branches[2..] {
+        assert_eq!(child.parent_id, Some(0), "the children's parent is the branch the BP was found on");
+        let worst = child
+            .points
+            .iter()
+            .map(|p| {
+                let (f, sharks) = (p.u[0], p.u[1]);
+                let on_curve = if f.abs() < 1e-9 { 0.6 } else { 3.0 * f * (1.0 - f) / (1.0 - (-5.0 * f).exp()) };
+                sharks.abs().max((p.lambda[0] - on_curve).abs())
+            })
+            .fold(0.0, f64::max);
+        assert!(worst < 1e-7, "branch {}: every point lies on the fish-only curve (worst {worst:.3e})", child.id);
+    }
+    let children: Vec<BifurcationInfo> = run.branches[2..].iter().flat_map(|b| b.bifurcations.clone()).collect();
+    let bp: Vec<f64> = located(&children, BifurcationKind::BranchPoint);
+    assert!(bp.iter().any(|p| (p - 0.821904345374).abs() < 1e-8), "the switched branch finds the BP at 0.821904345374: {bp:?}");
+    let lp = located(&children, BifurcationKind::Fold);
+    assert_eq!(lp.len(), 1, "and one fold");
+    close(lp[0], 0.832929322234, 1e-8, "the fold on the switched branch");
+}

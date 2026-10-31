@@ -19,8 +19,13 @@
 //! the spectrum and records a neutral saddle as such rather than discarding
 //! the zero, so a test-function crossing is never silently lost.
 //!
-//! Normal-form coefficients are milestone M3, so every record here has
-//! confidence `spectrum`.
+//! At a fold and a Hopf point the normal-form coefficient is computed
+//! ([`crate::normal_forms`]) when `compute_normal_forms` is on: a fold records
+//! `a`, a Hopf `l1`, `l1MatCont` and `omega` and is classified super- or
+//! subcritical, with confidence `coefficient` — or `degenerate`, when the
+//! coefficient is too close to zero to have a sign (a cusp or a Bautin point).
+//! Where the coefficient cannot be computed, the record keeps confidence
+//! `spectrum` and says why. Branch points and neutral saddles have none.
 //!
 //! [`process_singularity`]: DefiningSystem::process_singularity
 
@@ -28,6 +33,7 @@ use crate::bialternate::{hopf_test_function, is_hopf_spectrum, is_neutral_saddle
 use crate::continuation::{ContinuationOptions, DefiningSystem};
 use crate::linalg::{eigenvalues, normalised_determinant, unstable_dimension};
 use crate::matrix::Matrix;
+use crate::normal_forms::NormalFormCalculator;
 use crate::problem::BifurcationProblem;
 use crate::types::*;
 
@@ -43,6 +49,7 @@ pub struct EquilibriumCurve<P: BifurcationProblem> {
     active: usize,
     n: usize,
     eigenvalue_zero_tol: f64,
+    compute_normal_forms: bool,
 }
 
 impl<P: BifurcationProblem> EquilibriumCurve<P> {
@@ -61,7 +68,14 @@ impl<P: BifurcationProblem> EquilibriumCurve<P> {
             ));
         }
         let n = problem.state_dim();
-        Ok(Self { problem, lambda: lambda0.to_vec(), active, n, eigenvalue_zero_tol: options.eigenvalue_zero_tol })
+        Ok(Self {
+            problem,
+            lambda: lambda0.to_vec(),
+            active,
+            n,
+            eigenvalue_zero_tol: options.eigenvalue_zero_tol,
+            compute_normal_forms: options.compute_normal_forms,
+        })
     }
 
     pub fn problem(&self) -> &P {
@@ -173,6 +187,24 @@ impl<P: BifurcationProblem> DefiningSystem for EquilibriumCurve<P> {
                 }
                 info.kind = BifurcationKind::Fold;
                 info.detail = format!("fold: smallest |eigenvalue| = {smallest:.3e}");
+                // A fold is neither sub- nor supercritical: what a decides is
+                // whether it is non-degenerate (a ≠ 0) or hides a cusp (a = 0).
+                if self.compute_normal_forms {
+                    match NormalFormCalculator::new(&self.problem).fold(&x[..self.n], &self.lambda_at(x)) {
+                        Ok(f) => {
+                            info.normal_form.set("a", f.a);
+                            info.detail = f.detail;
+                            if f.degenerate {
+                                info.classification = Classification::Degenerate;
+                                info.confidence = Confidence::Degenerate;
+                            } else {
+                                info.confidence = Confidence::Coefficient;
+                            }
+                        }
+                        // Still a fold: only the classification rests on the spectrum.
+                        Err(e) => info.detail.push_str(&format!("; normal form unavailable ({e})")),
+                    }
+                }
             }
             TF_BRANCH_POINT => {
                 info.kind = BifurcationKind::BranchPoint;
@@ -183,6 +215,26 @@ impl<P: BifurcationProblem> DefiningSystem for EquilibriumCurve<P> {
                     info.kind = BifurcationKind::Hopf;
                     info.normal_form.set("omega", omega);
                     info.detail = format!("Hopf: omega = {omega:.6}");
+                    // l1 turns "a Hopf is here" into "a stable limit cycle
+                    // emerges here" (or an unstable one).
+                    if self.compute_normal_forms {
+                        match NormalFormCalculator::new(&self.problem).hopf(&x[..self.n], &self.lambda_at(x)) {
+                            Ok(h) => {
+                                info.normal_form.set("l1", h.l1);
+                                info.normal_form.set("omega", h.omega);
+                                info.normal_form.set("l1MatCont", h.l1_matcont());
+                                info.detail = h.detail;
+                                if h.degenerate {
+                                    info.classification = Classification::Degenerate;
+                                    info.confidence = Confidence::Degenerate;
+                                } else {
+                                    info.classification = if h.l1 < 0.0 { Classification::Supercritical } else { Classification::Subcritical };
+                                    info.confidence = Confidence::Coefficient;
+                                }
+                            }
+                            Err(e) => info.detail.push_str(&format!("; l1 unavailable ({e})")),
+                        }
+                    }
                 } else if is_neutral_saddle_spectrum(&values, tol) {
                     // §10.3: a record of its own kind, so that a test-function
                     // zero is never silently discarded.

@@ -4,7 +4,7 @@
 //! bifurcata run <model | file.ant> [--param P] [--range lo:hi] [--direction +|-|both]
 //!               [--start v1,v2,...] [--settings file] [--max-points n]
 //!               [--detect | --no-detect] [--no-spectrum] [--format json|csv]
-//!               [-o out.json] [--quiet]
+//!               [-o out.json] [--quiet] [--switch]
 //! bifurcata compare <out.json> <baseline.json> [--tol 1e-6] [--locations-only]
 //! bifurcata models
 //! ```
@@ -16,6 +16,7 @@
 use std::process::ExitCode;
 
 use bifurcata::continuation::ContinuationOptions;
+use bifurcata::derivatives::find_hidden_conservation;
 use bifurcata::models::{BUILTIN_MODELS, builtin_start_point, create_builtin, find_builtin};
 use bifurcata::problem::BifurcationProblem;
 use bifurcata::run::*;
@@ -25,7 +26,7 @@ use bifurcata::serialise::*;
 fn usage() -> ExitCode {
     eprintln!(
         "usage:\n  bifurcata run <model> [--param P] [--range lo:hi] [--direction +|-|both] [--start v1,v2,...]\n                \
-         [--settings file] [--max-points n] [--detect|--no-detect] [--no-spectrum] [--format json|csv] [-o file] [--quiet]\n  \
+         [--settings file] [--max-points n] [--detect|--no-detect] [--no-spectrum] [--format json|csv] [-o file] [--quiet] [--switch]\n  \
          bifurcata compare <out.json> <baseline.json> [--tol 1e-6] [--locations-only]\n  bifurcata models"
     );
     ExitCode::from(EXIT_USAGE as u8)
@@ -170,6 +171,7 @@ struct RunArgs {
     csv: bool,
     out: Option<String>,
     quiet: bool,
+    switch: bool,
 }
 
 fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
@@ -186,6 +188,7 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
         csv: false,
         out: None,
         quiet: false,
+        switch: false,
     };
     let mut i = 0;
     let value = |i: &mut usize, what: &str| -> Result<String, String> {
@@ -220,6 +223,7 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
             "--format" => a.csv = value(&mut i, "--format")?.eq_ignore_ascii_case("csv"),
             "-o" => a.out = Some(value(&mut i, "-o")?),
             "--quiet" => a.quiet = true,
+            "--switch" => a.switch = true,
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
             s if a.model.is_empty() => a.model = s.to_owned(),
             s => return Err(format!("unexpected argument {s}")),
@@ -316,7 +320,20 @@ fn run_command(args: &[String]) -> ExitCode {
         direction: a.direction,
         options: options.clone(),
     };
-    let result = match run.run() {
+    // A conserved combination the stoichiometry cannot see makes the Jacobian
+    // singular everywhere, and the corrector then dies with a bare "singular
+    // matrix". Say what it means instead.
+    if let Some(c) = find_hidden_conservation(run.problem, &run.u0, &run.lambda0) {
+        let largest = c.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let terms: Vec<String> =
+            c.iter().enumerate().filter(|(_, w)| w.abs() > 1e-6 * largest).map(|(i, w)| format!("{w:+.4}*{}", run.problem.state_name(i))).collect();
+        eprintln!(
+            "this model cannot be continued as written: its equations conserve {} = constant, which the stoichiometry cannot see,              so the Jacobian is singular everywhere. Drop one variable and substitute the total, or write the model with real              reactions so the conservation is found",
+            terms.join(" ")
+        );
+        return exit(EXIT_MODEL_LOAD);
+    }
+    let result = match if a.switch { run.run_switching() } else { run.run() } {
         Ok(r) => r,
         Err(e) => {
             eprintln!("{e}");
@@ -348,6 +365,9 @@ fn run_command(args: &[String]) -> ExitCode {
             for i in &b.bifurcations {
                 eprintln!("  {:<4} {param} = {:.10}   {}", i.kind.abbreviation(), i.point.lambda[active], i.detail);
             }
+        }
+        for f in &result.switch_failures {
+            eprintln!("  no switch at the BP ({f})");
         }
         for d in &result.declined {
             eprintln!("  declined {} at {param} = {:.10}: {}", d.kind.abbreviation(), d.parameter, d.detail);

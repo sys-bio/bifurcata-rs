@@ -7,9 +7,7 @@
 //!
 //! Differences from the Delphi suite: the round trip is asserted bit-exact
 //! (Delphi's reader was not correctly rounded and could promise only one ULP);
-//! the confidence mutation goes spectrum → coefficient, since this library has
-//! no normal forms until M3; and mutations are made on the parsed JSON rather
-//! than by replacing text.
+//! and mutations are made on the parsed JSON rather than by replacing text.
 
 use bifurcata::continuation::{ContinuationEngine, ContinuationOptions};
 use bifurcata::equilibrium::EquilibriumCurve;
@@ -124,8 +122,10 @@ fn comparator() {
     assert!(why.contains("kind differs"), "and the message names the kind difference: {why}");
 
     // §10.3: a changed confidence is a mismatch even at the same location.
-    assert_eq!(branch.bifurcations[0].confidence, Confidence::Spectrum, "the run carries a spectrum-backed confidence to mutate");
-    let why = compare_runs(&original, &mutated(&s, |v| v["bifurcations"][0]["confidence"] = "coefficient".into()), &o)
+    // Coefficient → spectrum is the regression that matters: the normal form
+    // silently failing and detection falling back on the spectrum alone.
+    assert_eq!(branch.bifurcations[0].confidence, Confidence::Coefficient, "the run carries a coefficient-backed confidence to mutate");
+    let why = compare_runs(&original, &mutated(&s, |v| v["bifurcations"][0]["confidence"] = "spectrum".into()), &o)
         .expect_err("a changed confidence is a mismatch even at the same location");
     assert!(why.contains("confidence differs"), "and the message names the confidence difference: {why}");
 
@@ -171,11 +171,12 @@ fn comparator() {
     let renamed = mutated(&s, |v| v["model"]["stateNames"] = serde_json::json!(["X", "Z"]));
     assert!(compare_runs(&renamed, &original, &o).is_err(), "different state names are a mismatch");
 
-    // Location-only comparison ignores what M2 cannot produce.
+    // Location-only comparison ignores confidence, classification and coefficients.
     let locations_only = CompareOptions { compare_normal_forms: false, ..o };
     let coefficient = mutated(&s, |v| {
-        v["bifurcations"][0]["confidence"] = "coefficient".into();
-        v["bifurcations"][0]["normalForm"]["l1"] = (-0.5).into();
+        v["bifurcations"][0]["confidence"] = "spectrum".into();
+        v["bifurcations"][0]["classification"] = "unknown".into();
+        v["bifurcations"][0]["normalForm"]["l1"] = 0.5.into();
     });
     assert_eq!(compare_runs(&coefficient, &original, &locations_only), Ok(()), "location-only ignores confidence and coefficients");
     let shifted = mutated(&s, |v| v["bifurcations"][0]["lambda"][0] = 2.001.into());

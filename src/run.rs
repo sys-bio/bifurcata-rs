@@ -2,6 +2,7 @@
 //! continue from a start point in one or both directions, each into its own
 //! branch, and summarise the outcome as an exit code and a message.
 
+use crate::branch_switch::BranchSwitcher;
 use crate::continuation::{ContinuationEngine, ContinuationOptions, Declined};
 use crate::equilibrium::EquilibriumCurve;
 use crate::problem::BifurcationProblem;
@@ -37,6 +38,8 @@ pub struct RunResult {
     pub meta: RunMetadata,
     /// Located zeros the defining system declined, with its reasons.
     pub declined: Vec<Declined>,
+    /// Branch points where a switch was attempted and failed, with the reason.
+    pub switch_failures: Vec<String>,
 }
 
 fn direction_name(d: i32) -> &'static str {
@@ -44,7 +47,22 @@ fn direction_name(d: i32) -> &'static str {
 }
 
 impl EquilibriumRun<'_> {
+    /// The branches through the start point, in each requested direction.
     pub fn run(&self) -> Result<RunResult, SolveStatus> {
+        self.run_inner(false)
+    }
+
+    /// As [`run`](Self::run), then switch at every branch point on those
+    /// branches and continue the other branch both ways, each as a child
+    /// branch (`parent_id`, `origin_bifurcation_id`). One level deep: branch
+    /// points on the children are reported, not switched at — recursive
+    /// exploration is the automatic diagram of §8, with budgets of its own.
+    /// Switches that fail are listed in `RunResult::switch_failures`.
+    pub fn run_switching(&self) -> Result<RunResult, SolveStatus> {
+        self.run_inner(true)
+    }
+
+    fn run_inner(&self, switch: bool) -> Result<RunResult, SolveStatus> {
         let p = self.problem;
         let curve = EquilibriumCurve::new(p, &self.lambda0, self.active, &self.options)?;
         let start = self.lambda0[self.active];
@@ -112,7 +130,44 @@ impl EquilibriumRun<'_> {
             }
             branches.push(branch);
         }
+        let mut switch_failures = Vec::new();
+        if switch {
+            let primary = branches.len();
+            for d in 0..primary {
+                let points: Vec<(BifurcationInfo, usize)> =
+                    branches[d].bifurcations.iter().filter(|b| b.kind == BifurcationKind::BranchPoint && !b.point.tangent.is_empty()).map(|b| (b.clone(), branches[d].id)).collect();
+                for (info, parent) in points {
+                    let x = curve.pack(&info.point.u, info.point.lambda[self.active]);
+                    // The first step off the branch point is the continuation's
+                    // own initial step: small enough to stay near it, large
+                    // enough not to fall back (which the switcher checks).
+                    let start = match BranchSwitcher::new(&curve, &self.options).switch_from(&x, &info.point.tangent, self.options.initial_step) {
+                        Ok(x) => x,
+                        Err(e) => {
+                            switch_failures.push(format!("{} = {:.10}: {e}", meta.active_parameter_names[0], info.point.lambda[self.active]));
+                            continue;
+                        }
+                    };
+                    for dir in [1, -1] {
+                        let mut child = Branch::new(branches.len());
+                        child.parent_id = Some(parent);
+                        child.origin_bifurcation_id = Some(info.id);
+                        let mut engine = ContinuationEngine::with_branch(&curve, self.options.clone(), child);
+                        let sink = std::rc::Rc::clone(&declined);
+                        engine.on_declined(move |x| sink.borrow_mut().push(x.clone()));
+                        if engine.initialise(&start, dir).is_err() {
+                            continue;
+                        }
+                        engine.run();
+                        let mut branch = engine.into_branch();
+                        branch.state_names = meta.state_names.clone();
+                        branch.parameter_names = (0..p.parameter_count()).map(|k| p.parameter_name(k)).collect();
+                        branches.push(branch);
+                    }
+                }
+            }
+        }
         let declined = declined.borrow().clone();
-        Ok(RunResult { branches, meta, declined })
+        Ok(RunResult { branches, meta, declined, switch_failures })
     }
 }

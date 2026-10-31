@@ -69,7 +69,7 @@ fn summary(run: &LoadedRun) -> String {
 #[test]
 fn builtin_models_match_the_delphi_baselines() {
     let Some(dir) = baselines_dir() else { return };
-    let locations = CompareOptions { compare_normal_forms: false, compare_points: false, ..Default::default() };
+    let locations = CompareOptions { compare_points: false, ..Default::default() };
     let mut failures = Vec::new();
     for name in ["brusselator", "selkov", "saddlenode", "transcritical"] {
         let text = std::fs::read_to_string(dir.join(format!("{name}.json"))).unwrap();
@@ -88,7 +88,7 @@ fn builtin_models_match_the_delphi_baselines() {
 #[test]
 fn builtin_model_points_match_the_delphi_baselines() {
     let Some(dir) = baselines_dir() else { return };
-    let with_points = CompareOptions { compare_normal_forms: false, ..Default::default() };
+    let with_points = CompareOptions::default();
     let mut failures = Vec::new();
     for name in ["brusselator", "selkov", "saddlenode", "transcritical"] {
         let text = std::fs::read_to_string(dir.join(format!("{name}.json"))).unwrap();
@@ -105,7 +105,13 @@ fn builtin_model_points_match_the_delphi_baselines() {
 /// parameter is a conserved total): each run's model, parameter and options
 /// from the baseline's own `run` section; the start from the steady-state
 /// solver, or from the explicit `--start` the Delphi `regen.bat` used.
-/// `ant_pp2_switch` needs branch switching, which is M3.
+///
+/// `ant_pp2_switch` is run with branch switching and compared on its first
+/// three branches only. Its fourth — the fish-only branch continued down
+/// through its crossing with the trivial branch at p1 = 0.6 — jumped onto the
+/// trivial branch in the Delphi run (fish ≈ 0 while p1 falls to the neutral
+/// saddle at 0.4), where ours stays on the fish-only curve; `tests/pp2.rs`
+/// checks ours against that curve's closed form.
 #[cfg(feature = "antimony")]
 #[test]
 fn antimony_models_match_the_delphi_baselines() {
@@ -116,12 +122,12 @@ fn antimony_models_match_the_delphi_baselines() {
     let mut files: Vec<String> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|f| (f.starts_with("ant_") || f == "csum_edelstein.json") && f != "ant_pp2_switch.json")
+        .filter(|f| f.starts_with("ant_") || f == "csum_edelstein.json")
         .collect();
     files.sort();
-    assert!(files.len() >= 20, "expected the Antimony baselines, found {}", files.len());
+    assert!(files.len() >= 21, "expected the Antimony baselines, found {}", files.len());
 
-    let locations = CompareOptions { compare_normal_forms: false, ..Default::default() };
+    let locations = CompareOptions::default();
     let mut report = Vec::new();
     let mut failures = 0;
     for file in &files {
@@ -133,7 +139,7 @@ fn antimony_models_match_the_delphi_baselines() {
         let active = problem.parameter_index(param).unwrap_or_else(|| panic!("{file}: no parameter {param}"));
         let lambda0 = problem.parameter_values();
         let start: Option<Vec<f64>> = match file.as_str() {
-            "ant_pp2_trivial.json" => Some(vec![0.0, 0.0]),
+            "ant_pp2_trivial.json" | "ant_pp2_switch.json" => Some(vec![0.0, 0.0]),
             "ant_pp2_coexist.json" => Some(vec![0.33333333333333, 2.0]),
             _ => None,
         };
@@ -150,7 +156,8 @@ fn antimony_models_match_the_delphi_baselines() {
         };
         let mut options = ContinuationOptions::default();
         apply_options_json(&text, &mut options).unwrap();
-        let run = EquilibriumRun {
+        let switching = file == "ant_pp2_switch.json";
+        let request = EquilibriumRun {
             problem: &problem,
             model_name: name.clone(),
             model_source: format!("{name}.ant"),
@@ -159,10 +166,18 @@ fn antimony_models_match_the_delphi_baselines() {
             u0,
             direction: baseline.meta.direction,
             options: options.clone(),
-        }
-        .run();
+        };
+        let run = if switching { request.run_switching() } else { request.run() };
+        let mut baseline = baseline;
         let ours = match run {
-            Ok(r) => load_run(&run_to_json_string(&r.branches, &r.meta, &options, &SerialiseOptions::default())).unwrap(),
+            Ok(mut r) => {
+                if switching {
+                    // See the note above: Delphi's fourth branch jumped branches.
+                    r.branches.truncate(3);
+                    baseline.branches.truncate(3);
+                }
+                load_run(&run_to_json_string(&r.branches, &r.meta, &options, &SerialiseOptions::default())).unwrap()
+            }
             Err(e) => {
                 failures += 1;
                 report.push(format!("{file}: {e}"));
