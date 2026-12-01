@@ -800,3 +800,231 @@ fn hopf_curve_reborders_as_its_null_vector_rotates() {
     assert!(moved[0] > 1e-2, "re-bordering on: v followed the rotating null vector (moved {:.3e})", moved[0]);
     assert!(moved[1] == 0.0, "re-bordering off: v stayed where it was seeded (moved {:.3e})", moved[1]);
 }
+
+// ---- Codim-2: Bautin, BT and Hopf-Hopf on a Hopf curve ----
+
+/// The Bautin normal form, dr/dt = r (m1 + m2 r^2 - r^4), rotating at w = 1.
+/// Parameters [m1, m2]. At the origin A = [[m1, -w], [w, m1]]: the Hopf curve
+/// is the LINE m1 = 0 with omega = w, and l1 = 2 m2 / omega (the normal-form
+/// identity pinned in tests/normal_forms.rs) vanishes at m2 = 0, the Bautin
+/// point. m1 never varies along the curve, so m2 is the primary parameter.
+struct BautinNF;
+
+const GH_W: f64 = 1.0;
+
+impl BifurcationProblem for BautinNF {
+    fn state_dim(&self) -> usize {
+        2
+    }
+    fn parameter_count(&self) -> usize {
+        2
+    }
+    fn residual(&self, u: &[f64], lambda: &[f64], r: &mut [f64]) {
+        let rr = u[0] * u[0] + u[1] * u[1];
+        let g = lambda[0] + lambda[1] * rr - rr * rr;
+        r[0] = g * u[0] - GH_W * u[1];
+        r[1] = GH_W * u[0] + g * u[1];
+    }
+    fn jacobian(&self, u: &[f64], lambda: &[f64], j: &mut Matrix) {
+        let rr = u[0] * u[0] + u[1] * u[1];
+        let g = lambda[0] + lambda[1] * rr - rr * rr;
+        // dg/d(r^2) = m2 - 2 r^2; d(r^2)/dx = 2x, d(r^2)/dy = 2y.
+        let (gx, gy) = ((lambda[1] - 2.0 * rr) * 2.0 * u[0], (lambda[1] - 2.0 * rr) * 2.0 * u[1]);
+        *j = Matrix::from_row_major(2, 2, &[g + gx * u[0], gy * u[0] - GH_W, GH_W + gx * u[1], g + gy * u[1]]);
+    }
+}
+
+/// Two independent oscillators, eigenvalues m1 +/- i w1 and a +/- i w2 at the
+/// origin. Parameters [m1, a]. Following the first block's Hopf curve
+/// (m1 = 0) in a, the second pair reaches the axis at a = 0: a Hopf-Hopf
+/// point, non-resonant with w1 = 1, w2 = 2.
+struct TwoOscillators;
+
+const HH_W1: f64 = 1.0;
+const HH_W2: f64 = 2.0;
+
+impl BifurcationProblem for TwoOscillators {
+    fn state_dim(&self) -> usize {
+        4
+    }
+    fn parameter_count(&self) -> usize {
+        2
+    }
+    fn residual(&self, u: &[f64], lambda: &[f64], r: &mut [f64]) {
+        let r1 = u[0] * u[0] + u[1] * u[1];
+        let r2 = u[2] * u[2] + u[3] * u[3];
+        r[0] = lambda[0] * u[0] - HH_W1 * u[1] - u[0] * r1;
+        r[1] = HH_W1 * u[0] + lambda[0] * u[1] - u[1] * r1;
+        r[2] = lambda[1] * u[2] - HH_W2 * u[3] - u[2] * r2;
+        r[3] = HH_W2 * u[2] + lambda[1] * u[3] - u[3] * r2;
+    }
+    fn jacobian(&self, u: &[f64], lambda: &[f64], j: &mut Matrix) {
+        let r1 = u[0] * u[0] + u[1] * u[1];
+        let r2 = u[2] * u[2] + u[3] * u[3];
+        *j = Matrix::zeros(4, 4);
+        j[(0, 0)] = lambda[0] - r1 - 2.0 * u[0] * u[0];
+        j[(0, 1)] = -HH_W1 - 2.0 * u[0] * u[1];
+        j[(1, 0)] = HH_W1 - 2.0 * u[1] * u[0];
+        j[(1, 1)] = lambda[0] - r1 - 2.0 * u[1] * u[1];
+        j[(2, 2)] = lambda[1] - r2 - 2.0 * u[2] * u[2];
+        j[(2, 3)] = -HH_W2 - 2.0 * u[2] * u[3];
+        j[(3, 2)] = HH_W2 - 2.0 * u[3] * u[2];
+        j[(3, 3)] = lambda[1] - r2 - 2.0 * u[3] * u[3];
+    }
+}
+
+/// Run a Hopf curve from x0 in `direction`; returns the branch and the
+/// declined candidates as (kind, reason).
+fn run_hopf_curve_declines<P: BifurcationProblem>(sys: &HopfCurveSystem<P>, x0: &[f64], direction: i32, opts: ContinuationOptions, what: &str) -> (Branch, Vec<(BifurcationKind, String)>) {
+    sys.seed_borders(x0).unwrap_or_else(|e| panic!("{what}: borders seeded ({e})"));
+    let mut engine = ContinuationEngine::new(sys, opts);
+    let declined = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sink = declined.clone();
+    engine.on_declined(move |d| sink.borrow_mut().push((d.kind, d.detail.clone())));
+    engine.initialise(x0, direction).unwrap_or_else(|e| panic!("{what}: initialised ({e})"));
+    engine.run();
+    let declined = declined.borrow().clone();
+    (engine.into_branch(), declined)
+}
+
+fn run_hopf_curve<P: BifurcationProblem>(sys: &HopfCurveSystem<P>, x0: &[f64], opts: ContinuationOptions, what: &str) -> Branch {
+    run_hopf_curve_declines(sys, x0, 1, opts, what).0
+}
+
+/// The reason a candidate of `kind` was declined; panics if none was.
+fn declined_reason(declined: &[(BifurcationKind, String)], kind: BifurcationKind, what: &str) -> String {
+    declined.iter().find(|(k, _)| *k == kind).map(|(_, r)| r.clone()).unwrap_or_else(|| panic!("{what}: a {kind:?} candidate was declined; declines: {declined:?}"))
+}
+
+#[test]
+fn bautin_detected_on_its_normal_form() {
+    let opts = ContinuationOptions { parameter_min: -0.8, parameter_max: 0.8, max_points: 600, ..ContinuationOptions::default() };
+    let sys = HopfCurveSystem::new(BautinNF, &[0.0, -0.5], 1, 0, &opts).unwrap();
+    let branch = run_hopf_curve(&sys, &sys.pack(&[0.0, 0.0], -0.5, 0.0), opts, "Bautin");
+    let worst = branch.points.iter().map(|p| p.lambda[0].abs().max(p.u[0].abs()).max(p.u[1].abs())).fold(0.0, f64::max);
+    assert!(worst < 1e-8, "Bautin: the Hopf curve is m1 = 0 at the origin (worst |diff| = {worst:.3e})");
+    let ghs: Vec<_> = branch.bifurcations.iter().filter(|b| b.kind == BifurcationKind::Bautin).collect();
+    assert!(!ghs.is_empty(), "Bautin: a generalised Hopf point was found (out of {} bifurcations)", branch.bifurcations.len());
+    let best = ghs.iter().map(|b| b.point.lambda[1].abs()).fold(f64::INFINITY, f64::min);
+    assert!(best < 1e-4, "Bautin: it sits at m2 = 0, where l1 = 2 m2 / omega vanishes (|m2| = {best:.3e})");
+}
+
+#[test]
+fn bogdanov_takens_from_the_hopf_side() {
+    // The BT normal form's Hopf branch: x = 0, b1 = 0, b2 < 0, omega =
+    // sqrt(-b2), the pair collapsing onto the origin at b2 = 0 - the same BT
+    // the fold curve reaches. There the pair product and det F_u are the
+    // same quantity, -b2, so ZH must decline to claim the point.
+    let opts = ContinuationOptions { parameter_min: -1.2, parameter_max: 0.4, max_points: 600, ..ContinuationOptions::default() };
+    let sys = HopfCurveSystem::new(BogdanovTakensNF, &[0.0, -1.0], 1, 0, &opts).unwrap();
+    let (branch, declined) = run_hopf_curve_declines(&sys, &sys.pack(&[0.0, 0.0], -1.0, 0.0), 1, opts, "BT from the Hopf side");
+    // Declined as the BT it is (not in Delphi's suite). The located point is
+    // just on the Hopf side, with a tiny imaginary pair still present, so it
+    // is the pair-at-zero guard that declines it, not the imaginary-pair one.
+    let reason = declined_reason(&declined, BifurcationKind::ZeroHopf, "BT from the Hopf side");
+    assert!(reason.contains("Bogdanov-Takens"), "BT from the Hopf side: the ZH candidate is declined as the BT: {reason}");
+
+    let mut with_pair = 0;
+    let mut worst = 0.0f64;
+    for p in branch.points.iter().filter(|p| p.lambda[1] < -1e-6) {
+        if let Some(omega) = sys.omega_at(&sys.pack(&p.u, p.lambda[1], p.lambda[0])) {
+            with_pair += 1;
+            worst = worst.max((omega - (-p.lambda[1]).sqrt()).abs());
+        }
+    }
+    assert!(with_pair > 10, "BT from the Hopf side: {with_pair} points carry an imaginary pair");
+    assert!(worst < 1e-7, "BT from the Hopf side: omega = sqrt(-b2) along the curve (worst |diff| = {worst:.3e})");
+
+    let bts: Vec<_> = branch.bifurcations.iter().filter(|b| b.kind == BifurcationKind::BogdanovTakens).collect();
+    assert!(!bts.is_empty(), "BT from the Hopf side: found");
+    let best = bts.iter().map(|b| b.point.lambda[1].abs()).fold(f64::INFINITY, f64::min);
+    assert!(best < 1e-4, "BT from the Hopf side: at b2 = 0 (|b2| = {best:.3e})");
+    assert_eq!(count(&branch, BifurcationKind::ZeroHopf), 0, "BT from the Hopf side: NOT reported as a zero-Hopf - the discrimination has to come from the spectrum");
+}
+
+#[test]
+fn hopf_hopf_detected_on_two_oscillators() {
+    let opts = ContinuationOptions { parameter_min: -0.6, parameter_max: 0.6, max_points: 800, ..ContinuationOptions::default() };
+    let sys = HopfCurveSystem::new(TwoOscillators, &[0.0, -0.4], 1, 0, &opts).unwrap();
+    let branch = run_hopf_curve(&sys, &sys.pack(&[0.0; 4], -0.4, 0.0), opts, "Hopf-Hopf");
+    let (lo, hi) = branch.points.iter().map(|p| p.lambda[1]).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    // M is rank-2 deficient at the HH and a rank-1 border cannot repair
+    // that, so getting through at all is worth asserting.
+    assert!(lo < -0.35 && hi > 0.35, "Hopf-Hopf: the curve traced THROUGH the point where both pairs are on the axis, a in [{lo:.4}, {hi:.4}]");
+    let hhs: Vec<_> = branch.bifurcations.iter().filter(|b| b.kind == BifurcationKind::HopfHopf).collect();
+    let kinds: Vec<_> = branch.bifurcations.iter().map(|b| b.kind).collect();
+    assert_eq!(hhs.len(), 1, "Hopf-Hopf: exactly one reported: {kinds:?}");
+    // Looser than the others: the HH test function is the least well behaved.
+    let a = hhs[0].point.lambda[1].abs();
+    assert!(a < 1e-3, "Hopf-Hopf: at a = 0, where the second pair reaches the axis (|a| = {a:.3e})");
+}
+
+/// Lorenz-84 (websim's `lorenz84.ant`), alpha = 0.25, beta = 4. Parameters
+/// [F, G].
+struct Lorenz84;
+
+const L84_ALPHA: f64 = 0.25;
+const L84_BETA: f64 = 4.0;
+
+impl BifurcationProblem for Lorenz84 {
+    fn state_dim(&self) -> usize {
+        3
+    }
+    fn parameter_count(&self) -> usize {
+        2
+    }
+    fn residual(&self, u: &[f64], lambda: &[f64], r: &mut [f64]) {
+        let (x, y, z, f, g) = (u[0], u[1], u[2], lambda[0], lambda[1]);
+        r[0] = -y * y - z * z - L84_ALPHA * (x - f);
+        r[1] = x * y - L84_BETA * x * z - y + g;
+        r[2] = L84_BETA * x * y + x * z - z;
+    }
+    fn jacobian(&self, u: &[f64], _lambda: &[f64], j: &mut Matrix) {
+        let (x, y, z) = (u[0], u[1], u[2]);
+        *j = Matrix::from_row_major(
+            3,
+            3,
+            &[-L84_ALPHA, -2.0 * y, -2.0 * z, y - L84_BETA * z, x - 1.0, -L84_BETA * x, L84_BETA * y + z, L84_BETA * x, x - 1.0],
+        );
+    }
+}
+
+#[test]
+fn lorenz84_hopf_curve_zero_hopf_is_not_a_bautin() {
+    // Not in Delphi's unit suite; Delphi met it on this model. l1 has a POLE
+    // at a zero-Hopf (A^-1 B(q, qbar) with A singular), so l1 changes sign
+    // there and, without the guards in process_singularity, a "Bautin" with
+    // l1 in the hundreds is reported beside each zero-Hopf. The start is the
+    // first point of the Delphi baseline `lorenz84_hopf.json` (a Hopf point
+    // found by continuation in F at G = 1), and the options are that run's;
+    // the zero-Hopf values are the baseline's.
+    let opts = ContinuationOptions {
+        initial_step: 0.002,
+        min_step: 2e-7,
+        max_step: 0.02,
+        max_points: 4000,
+        parameter_min: 1.0,
+        parameter_max: 2.2,
+        ..ContinuationOptions::default()
+    };
+    let x0 = [1.0538897751650063, -0.003031970987419463, 0.23717769929027657, 1.2789395907463115, 1.0000000009506005];
+    let mut zero_hopfs = Vec::new();
+    for direction in [1, -1] {
+        let sys = HopfCurveSystem::new(Lorenz84, &[2.0, 1.0], 0, 1, &opts).unwrap();
+        let (branch, declined) = run_hopf_curve_declines(&sys, &x0, direction, opts.clone(), "Lorenz-84");
+        let kinds: Vec<_> = branch.bifurcations.iter().map(|b| (b.kind, b.point.lambda.clone())).collect();
+        assert_eq!(count(&branch, BifurcationKind::Bautin), 0, "Lorenz-84 (direction {direction}): no Bautin point - l1 crosses zero only through its pole at the zero-Hopf: {kinds:?}");
+        // Declined by the pole guard, not merely by the |l1| bound: each guard
+        // alone keeps the count at zero here (found by mutation).
+        let reason = declined_reason(&declined, BifurcationKind::Bautin, "Lorenz-84");
+        assert!(reason.contains("pole at a zero-Hopf"), "Lorenz-84 (direction {direction}): the Bautin candidate is declined as l1's pole at the zero-Hopf: {reason}");
+        zero_hopfs.extend(branch.bifurcations.iter().filter(|b| b.kind == BifurcationKind::ZeroHopf).cloned());
+    }
+    assert_eq!(zero_hopfs.len(), 2, "Lorenz-84: two zero-Hopf points, one each way");
+    for zh in &zero_hopfs {
+        let (f, g, omega) = (zh.point.lambda[0], zh.point.lambda[1], zh.normal_form.get_or("omega", 0.0));
+        close(f, 1.68405172, 1e-6, "Lorenz-84 zero-Hopf: F as in the Delphi baseline");
+        close(g.abs(), 1.68296855, 1e-6, "Lorenz-84 zero-Hopf: |G| as in the Delphi baseline");
+        close(omega, 4.52577627, 1e-6, "Lorenz-84 zero-Hopf: omega as in the Delphi baseline");
+    }
+}

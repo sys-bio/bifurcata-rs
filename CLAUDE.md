@@ -139,6 +139,14 @@ no callback-only access) so they cross that boundary easily.
   it landed on the trivial branch. Ours stays on the fish-only curve (checked
   against the closed form in `tests/pp2.rs`); the baseline test compares that
   run's first three branches only.
+- **Codim-2 guards no test reaches** (mutation-tested in M4 step 5; each
+  removal passes every test): on the Hopf curve, the |l1| <= 1 bound on a
+  Bautin (the pole guard always fires first on Lorenz-84), "a Bautin only
+  where the pair is imaginary", ZH's "no imaginary pair" decline (the
+  located BT keeps a tiny pair, so the pair-at-zero guard declines it), and
+  HH's two-pairs count (the second-pair test only jumps in cases no model
+  here produces). Defensive, kept from Delphi; a model that reaches one is
+  worth adding.
 - **`--trace` is not implemented.** The baseline tests take their options
   from the baseline's own `run.options`, not from the model's block.
 

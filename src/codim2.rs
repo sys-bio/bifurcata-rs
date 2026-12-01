@@ -50,7 +50,9 @@ use crate::bialternate::{bialternate, bialternate_dim, hopf_test_function, is_ho
 use crate::bordered::{BorderedSolver, DirectBordered};
 use crate::continuation::{ContinuationOptions, DefiningSystem};
 use crate::derivatives::FdDirectional;
-use crate::linalg::{eigenvalues, null_vector, unstable_dimension};
+use crate::complex::Complex;
+use crate::linalg::{eigenvalues, normalised_determinant, null_vector, unstable_dimension};
+use crate::normal_forms::{HopfCoefficients, NormalFormCalculator};
 use crate::matrix::{Matrix, dot, norm2};
 use crate::problem::BifurcationProblem;
 use crate::types::{BifurcationInfo, BifurcationKind, Confidence, CurvePoint, SolveCode, SolveStatus};
@@ -963,9 +965,74 @@ impl<P: BifurcationProblem> HopfCurveSystem<P> {
     /// omega at x from the spectrum; `None` where the pair making M singular
     /// is real (a neutral saddle) or there is no pair on the axis.
     pub fn omega_at(&self, x: &[f64]) -> Option<f64> {
-        let values = eigenvalues(&self.frame.state_jacobian(self.functional.borrow().problem(), x)).ok()?;
+        let values = eigenvalues(&self.state_jacobian(x)).ok()?;
         is_hopf_spectrum(&values, self.frame.eigenvalue_zero_tol)
     }
+
+    fn state_jacobian(&self, x: &[f64]) -> Matrix {
+        self.frame.state_jacobian(self.functional.borrow().problem(), x)
+    }
+
+    fn hopf_coefficients(&self, x: &[f64]) -> Result<HopfCoefficients, String> {
+        let bf = self.functional.borrow();
+        NormalFormCalculator::new(bf.problem()).hopf(&x[..self.frame.n], &self.lambda_at(x))
+    }
+}
+
+/// Test-function slots on a Hopf curve.
+const TFH_BAUTIN: usize = 0;
+const TFH_BT: usize = 1;
+const TFH_ZH: usize = 2;
+const TFH_HH: usize = 3;
+
+/// A Bautin point has l1 = 0. Bisection gets it to a few times the accuracy
+/// of the finite-differenced third derivatives behind l1, so this is generous:
+/// it exists to reject pole crossings, where l1 is in the hundreds, not to
+/// judge how well a genuine zero converged.
+const BAUTIN_L1_TOL: f64 = 1.0;
+
+/// The pair of eigenvalues whose sum is nearest zero: the pair making the
+/// bialternate product singular, so the pair the curve follows.
+#[derive(Clone, Copy)]
+struct CriticalPair {
+    a: usize,
+    b: usize,
+    /// Re(mu_a mu_b): omega^2 > 0 for a pair +/- i omega, -mu^2 < 0 for a real
+    /// pair mu, -mu, and zero exactly where they meet - the BT. A proper
+    /// sign-changing test function, where omega is not: omega simply ceases
+    /// to exist on the neutral-saddle side.
+    product: f64,
+}
+
+fn critical_pair(values: &[Complex]) -> Option<CriticalPair> {
+    let mut best: Option<(f64, usize, usize)> = None;
+    for i in 0..values.len() {
+        for j in i + 1..values.len() {
+            let s = (values[i].re + values[j].re).abs() + (values[i].im + values[j].im).abs();
+            if best.is_none_or(|(b, _, _)| s < b) {
+                best = Some((s, i, j));
+            }
+        }
+    }
+    let (_, a, b) = best?;
+    // The real part of the product; for a conjugate pair the imaginary part is 0.
+    let product = values[a].re * values[b].re - values[a].im * values[b].im;
+    Some(CriticalPair { a, b, product })
+}
+
+/// The real part of the complex eigenvalue, outside the critical pair,
+/// nearest the imaginary axis. Its sign change is a second pair crossing:
+/// Hopf-Hopf. Deliberately the weakest test: which eigenvalue is "the second
+/// pair" can change between points, and then this jumps rather than crosses,
+/// so it can miss an HH or offer a false one. Section 6.6 asks only that HH
+/// be DETECTED, and process_singularity confirms against the spectrum.
+fn second_pair_real_part(values: &[Complex], pair: CriticalPair, tol: f64) -> Option<f64> {
+    values
+        .iter()
+        .enumerate()
+        .filter(|&(k, z)| k != pair.a && k != pair.b && z.im.abs() >= tol)
+        .min_by(|(_, x), (_, y)| x.re.abs().total_cmp(&y.re.abs()))
+        .map(|(_, z)| z.re)
 }
 
 impl<P: BifurcationProblem> DefiningSystem for HopfCurveSystem<P> {
@@ -1003,17 +1070,126 @@ impl<P: BifurcationProblem> DefiningSystem for HopfCurveSystem<P> {
     }
 
     fn test_function_count(&self) -> usize {
-        0
+        4
     }
 
-    fn test_functions(&self, _x: &[f64], _tau: &[f64], _psi: &mut [f64]) {}
-
-    fn test_function_kind(&self, _i: usize) -> BifurcationKind {
-        BifurcationKind::None
+    fn test_functions(&self, x: &[f64], _tau: &[f64], psi: &mut [f64]) {
+        psi.iter_mut().for_each(|v| *v = 0.0);
+        let a = self.state_jacobian(x);
+        let Ok(values) = eigenvalues(&a) else {
+            return;
+        };
+        // GH: l1, zero where the Hopf turns from super- to subcritical.
+        if let Ok(h) = self.hopf_coefficients(x) {
+            psi[TFH_BAUTIN] = h.l1;
+        }
+        // BT: the product of the critical pair (see `critical_pair`).
+        if let Some(pair) = critical_pair(&values) {
+            psi[TFH_BT] = pair.product;
+            // HH: a second pair crossing the axis.
+            if let Some(re2) = second_pair_real_part(&values, pair, self.frame.eigenvalue_zero_tol) {
+                psi[TFH_HH] = re2;
+            }
+        }
+        // ZH: a real eigenvalue joining the pair, so F_u itself is singular.
+        psi[TFH_ZH] = normalised_determinant(&a);
     }
 
-    fn process_singularity(&self, i: usize, _x: &[f64], _tau: &[f64]) -> Result<BifurcationInfo, String> {
-        Err(format!("Hopf curve: unknown test function {i}"))
+    fn test_function_kind(&self, i: usize) -> BifurcationKind {
+        match i {
+            TFH_BAUTIN => BifurcationKind::Bautin,
+            TFH_BT => BifurcationKind::BogdanovTakens,
+            TFH_ZH => BifurcationKind::ZeroHopf,
+            TFH_HH => BifurcationKind::HopfHopf,
+            _ => BifurcationKind::None,
+        }
+    }
+
+    fn process_singularity(&self, i: usize, x: &[f64], _tau: &[f64]) -> Result<BifurcationInfo, String> {
+        let values = eigenvalues(&self.state_jacobian(x)).map_err(|e| format!("the eigenvalue computation failed at the located point: {}", e.detail))?;
+        let eig_tol = self.frame.eigenvalue_zero_tol;
+        let tol = eig_tol.sqrt();
+        let mut info = BifurcationInfo { point: self.decode(x), confidence: Confidence::Spectrum, ..Default::default() };
+        let pair = critical_pair(&values).ok_or("no eigenvalue pair could be identified here")?;
+        let hopf_omega = is_hopf_spectrum(&values, eig_tol);
+        let smallest = values.iter().map(|z| z.modulus()).fold(f64::INFINITY, f64::min);
+
+        match i {
+            TFH_BAUTIN => {
+                // Only meaningful where the pair is imaginary: l1 crossing zero
+                // on the neutral-saddle part of the curve is nothing.
+                let omega = hopf_omega.ok_or("the first Lyapunov coefficient changed sign where the critical pair is not imaginary, so this is not a Bautin point")?;
+                let h = self.hopf_coefficients(x).map_err(|e| format!("the first Lyapunov coefficient could not be computed here: {e}"))?;
+                // l1 has a POLE at a zero-Hopf: its formula contains
+                // A^-1 B(q, qbar), and A is singular exactly there. Two guards,
+                // since either alone lets something through: F_u must not be
+                // near singular, and |l1| must actually be small. Without them
+                // the Lorenz-84 Hopf curve reports a "Bautin" with l1 = 691 a
+                // few thousandths from each of its zero-Hopf points (Delphi).
+                if smallest <= tol {
+                    return Err(format!(
+                        "the first Lyapunov coefficient changed sign through its pole at a zero-Hopf point (smallest eigenvalue modulus {smallest:.3e}, l1 = {:.3e}), not through zero, so this is not a Bautin point",
+                        h.l1
+                    ));
+                }
+                if h.l1.abs() > BAUTIN_L1_TOL {
+                    return Err(format!("l1 = {:.3e} is too large to be a Bautin point; the sign change is a pole, not a zero", h.l1));
+                }
+                info.kind = BifurcationKind::Bautin;
+                info.normal_form.set("l1", h.l1);
+                info.normal_form.set("omega", omega);
+                info.confidence = Confidence::Coefficient;
+                info.detail = format!("Bautin (generalised Hopf): l1 = {:.3e} vanishes at omega = {omega:.6}, so the Hopf changes between supercritical and subcritical here", h.l1);
+            }
+            TFH_BT => {
+                // The pair product through zero: the pair itself at the origin.
+                if smallest > tol {
+                    return Err(format!("the critical pair product vanished but the smallest eigenvalue modulus is {smallest:.3e}, so there is no double zero here"));
+                }
+                info.kind = BifurcationKind::BogdanovTakens;
+                info.normal_form.set("pairProduct", pair.product);
+                info.detail = format!(
+                    "Bogdanov-Takens: the imaginary pair has collapsed to a double zero (pair product = {:.3e}, smallest modulus = {smallest:.3e}). Beyond this point the curve carries neutral saddles rather than Hopf points.",
+                    pair.product
+                );
+            }
+            TFH_ZH => {
+                // det F_u = 0: a zero-Hopf if the imaginary pair is still there,
+                // a BT if the "zero" is the pair itself.
+                let Some(omega) = hopf_omega else {
+                    return Err(format!(
+                        "the determinant vanished but there is no imaginary pair here (critical pair product = {:.3e}), so this is the Bogdanov-Takens point, reported by its own test function",
+                        pair.product
+                    ));
+                };
+                if pair.product.abs() <= tol {
+                    return Err("the determinant vanished because the critical pair is itself at zero, which is a Bogdanov-Takens point".to_owned());
+                }
+                info.kind = BifurcationKind::ZeroHopf;
+                info.normal_form.set("omega", omega);
+                info.detail = format!("zero-Hopf: a real eigenvalue reached zero alongside the imaginary pair, omega = {omega:.6}");
+            }
+            TFH_HH => {
+                // Count the pairs on the axis rather than trusting the test
+                // function, the least reliable of the four.
+                let on_axis = values.iter().filter(|z| z.im > eig_tol && z.re.abs() <= tol).count();
+                if on_axis < 2 {
+                    return Err(format!("the second pair's real part changed sign but only {on_axis} imaginary pair(s) are on the axis here, so this is not a Hopf-Hopf point"));
+                }
+                info.kind = BifurcationKind::HopfHopf;
+                if let Some(re2) = second_pair_real_part(&values, pair, eig_tol) {
+                    info.normal_form.set("secondPairRealPart", re2);
+                }
+                if let Some(omega) = hopf_omega {
+                    info.normal_form.set("omega", omega);
+                }
+                // Detected, not computed (section 6.6): the confidence stays
+                // at the spectrum.
+                info.detail = format!("Hopf-Hopf: {on_axis} imaginary pairs on the axis at once. Its normal form is not computed in this revision.");
+            }
+            _ => return Err(format!("Hopf curve: unknown test function {i}")),
+        }
+        Ok(info)
     }
 
     fn decode(&self, x: &[f64]) -> CurvePoint {
