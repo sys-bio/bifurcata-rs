@@ -5,7 +5,9 @@ Today it follows **branches of equilibria** as a parameter varies, works out
 their **stability** at every point, **detects and locates folds, branch
 points and Hopf points** along the way, **classifies** them — is a Hopf point
 supercritical (a stable limit cycle is born) or subcritical? — and **switches**
-onto the other branch at a branch point. It reads biochemical models written
+onto the other branch at a branch point. It then follows **folds and Hopf
+points in two parameters**, finding the codimension-2 points where they
+meet or degenerate. It reads biochemical models written
 in Antimony, and because it is pure Rust it runs in the browser as well as on
 the desktop.
 
@@ -48,7 +50,27 @@ https://sys-bio.github.io/websim/** (Examples → Bifurcation examples, then Run
 - **Branch switching** at a simple branch point: the algebraic branching
   equation gives the tangent of the crossing branch, the first step is checked
   to have really left the original one, and the new branch is continued both
-  ways (`run --switch`, or `EquilibriumRun::run_switching`).
+  ways (`run --switch`, or `EquilibriumRun::run_switching`). A branch
+  continued back through a branch point goes straight through on the branch
+  it was on.
+- **Two-parameter curves** (codimension 2): a fold or Hopf point found on an
+  equilibrium branch is followed as a second parameter varies, by minimally
+  augmented defining systems (dimension n + 2; the Hopf curve uses the
+  bialternate product, so its frequency need not be an unknown). Along them:
+  - on a **fold curve**: **cusps** (CP), **Bogdanov-Takens** points (BT) and
+    **zero-Hopf** points (ZH);
+  - on a **Hopf curve**: **Bautin** points (GH, where the Hopf changes
+    between super- and subcritical), BT, ZH and **double-Hopf** points (HH),
+    the curve passing on through the neutral saddles beyond a BT;
+  - **normal forms** for the cusp (its coefficient c) and the BT point (its
+    (a, b)), in MatCont's conventions;
+  - **switching** between the fold and Hopf curves where they meet, at ZH and
+    BT points (`curve --switch`, or `CurveRun` with `switch`).
+
+  Each candidate is confirmed from the spectrum before it is reported: a
+  sign change through a pole (the fold coefficient's at a BT, l1's at a ZH) is
+  declined, with the reason, rather than reported as a cusp or a Bautin
+  point.
 - **Antimony models** (feature `antimony`), through websim's model layer:
   conservation laws are found automatically and the analysis runs on the
   reduced system, and conserved totals can themselves be varied (as
@@ -61,16 +83,22 @@ https://sys-bio.github.io/websim/** (Examples → Bifurcation examples, then Run
   declined, with its reason.
 - **Output** in the `bifurcata/1` JSON schema shared with the Delphi version
   (an exact round trip), CSV, and a comparator for regression testing.
-- **A console program**, `bifurcata`, with `run`, `compare` and `models`. It
+- **A console program**, `bifurcata`, with `run`, `curve`, `compare` and
+  `models`. It
   also warns when a model's equations conserve something its stoichiometry
   does not show, which would make every point singular.
 
 ### Not yet
 
-Next (milestone M4): **two-parameter curves** — following folds and Hopf
-points as a second parameter varies, and the codimension-2 points on them
-(cusp, Bogdanov–Takens, zero-Hopf, Bautin, double Hopf). Periodic orbits are a
-later decision.
+- **Zero-Hopf and double-Hopf normal forms**: ZH and HH points are found and
+  located, but their coefficients are not computed (there is no independent
+  value yet to check ZH's against); nor is the Bautin point's second
+  Lyapunov coefficient.
+- **A range for a curve's second parameter**: only the first is bounded, so a
+  curve that runs off in the second ends at the point limit.
+- **Starting curves from a BT or ZH point onto the homoclinic or
+  Neimark-Sacker curves**, and everything else to do with **periodic
+  orbits**: a later decision.
 
 ## How well it agrees
 
@@ -90,12 +118,19 @@ later decision.
   first Lyapunov coefficient l1 = −1/2 (also BifurcationKit's value) and the
   Hopf normal form's l1 = 2L/ω; branch tangents of the transcritical and the
   pitchfork.
-- **Published values**: the catalytic oscillator of MatCont's manual (§8.1.5)
-  to six or seven figures; the Tyson–Novak 2001 cell-cycle model's two folds
-  and three Hopf points.
+- **Published values**: the catalytic oscillator of MatCont's manual
+  (August 2019 edition, §8.1.5 and §8.2.5): its Hopf points and folds, and on
+  its two-parameter fold and Hopf curves the cusp, both Bogdanov-Takens
+  points and both Bautin points, all to the six printed decimals; the cusp
+  coefficient c and both BT (a, b) to 3e-6 or better. The Tyson–Novak 2001
+  cell-cycle model's two folds and three Hopf points.
+- **Two-parameter curves against the Delphi version**: `bistable`'s fold curve
+  and Lorenz-84's Hopf curve, with and without switching, agree point for
+  point (to 1e-6) and in every codimension-2 point; `bistable`'s cusp also
+  matches its closed form (3√3/4, 1/8) to 1e-10.
 - The Delphi test suites for Newton, continuation, the bialternate product,
-  scaling, serialisation, directional derivatives, normal forms and branch
-  switching are ported, and each test has been checked by breaking the code
+  scaling, serialisation, directional derivatives, normal forms, branch
+  switching and codimension 2 are ported, and each test has been checked by breaking the code
   on purpose and watching it fail.
 
 ## Quick start
@@ -107,6 +142,7 @@ cargo run --features antimony --bin bifurcata -- run model.ant --param k1 --rang
 cargo run --bin bifurcata -- run brusselator          # a built-in model
 cargo run --bin bifurcata -- models                   # list the built-in models
 cargo run --bin bifurcata -- compare out.json baseline.json
+cargo run --features antimony --bin bifurcata -- curve lorenz84.ant --param F --param2 G --type hopf --range 1:2.2 --switch
 ```
 
 `run` starts from the model's steady state (or `--start v1,v2,...`) and
@@ -116,6 +152,13 @@ are summarised on stderr; the run itself goes to `-o` (or stdout) as JSON, or
 as CSV with `--format csv`. `--switch` also follows the other branch at each
 branch point. Other options: `--settings file.json`, `--max-points n`,
 `--no-detect`, `--no-spectrum`, `--quiet`.
+
+`curve` takes the same options plus `--param2` and `--type fold|hopf`: it
+continues the equilibrium branch in `--param` until a fold (or Hopf point)
+turns up, then follows that point in both parameters, both ways; `--range`
+bounds the first. With `--switch` it also follows the curve of the other kind
+through each zero-Hopf and Bogdanov-Takens point found. The output is the
+same schema with two active parameters.
 
 Exit codes: 0 finished, 1 stopped at a parameter or state bound (normal),
 2 continuation failed, 3 no starting point, 4 model error, 5 `compare` found a
@@ -152,6 +195,36 @@ for branch in &run.branches {
     }
 }
 ```
+
+### A two-parameter curve, from Rust
+
+```rust
+use bifurcata::run::{CurveKind, CurveRun};
+
+let curve = CurveRun {
+    problem: &problem,
+    model_name: "lorenz84".into(),
+    model_source: "lorenz84.ant".into(),
+    u0: problem.find_steady_state(&lambda0)?,
+    active: problem.parameter_index("F").unwrap(), // the seed run's parameter; bounded
+    second: problem.parameter_index("G").unwrap(), // free along the curve
+    lambda0,
+    direction: 0,
+    kind: CurveKind::Hopf, // or CurveKind::Fold
+    switch: true,          // also the fold curves through each ZH and BT
+    options: ContinuationOptions { parameter_min: 1.0, parameter_max: 2.2, ..Default::default() },
+}
+.run()?;
+// Every point of every branch is a Hopf point (or, beyond a BT, a neutral
+// saddle); the codimension-2 points are in each branch's `bifurcations`,
+// with their normal forms (`c` at a cusp, `a` and `b` at a BT).
+```
+
+`CurveRun::find_seed` and `run_from` split the run in two, so a front end can
+start a curve from a point the user picked. The curve systems themselves
+(`codim2::FoldCurveSystem`, `codim2::HopfCurveSystem`) are `DefiningSystem`s
+like the equilibrium curve, and can be stepped one point at a time with
+`ContinuationEngine`.
 
 ### Your own equations, step by step
 

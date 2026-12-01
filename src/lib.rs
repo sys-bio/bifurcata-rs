@@ -9,11 +9,14 @@
 //! what the library does) and checked against its tests and baselines. Pure
 //! Rust, so that it runs in the browser as well as on the desktop.
 //!
-//! Milestones M1–M2: the foundations (types, complex arithmetic, dense linear
+//! Milestones M1–M4: the foundations (types, complex arithmetic, dense linear
 //! algebra, the bordered solver, the problem contract, test problems), then
 //! Newton, pseudo-arclength continuation of equilibria with fold, branch-point
 //! and Hopf detection, the `bifurcata/1` output schema and its comparator, and
-//! (feature `antimony`) Antimony models through websim's model crate.
+//! (feature `antimony`) Antimony models through websim's model crate; normal
+//! forms and branch switching (M3); and two-parameter fold and Hopf curves
+//! with their codimension-2 points, cusp and Bogdanov-Takens normal forms, and
+//! switching between the curves ([`codim2`], [`run::CurveRun`]; M4).
 
 #[cfg(feature = "antimony")]
 pub mod antimony;

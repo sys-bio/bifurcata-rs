@@ -213,15 +213,21 @@ no callback-only access) so they cross that boundary easily.
 
 ## Next session
 
-**M4**, the new numerics, comes first; the web app (M5) has lower priority
-(December 2026). **M4**: codimension-2 fold and Hopf curves, CP/BT/ZH/GH/HH detection, CP/BT/ZH
-normal forms, the `curve` command; exit criteria in the plan's §8
-(`Tests.Codim2` ported; the `bistable_fold` and `lorenz84_hopf` baselines;
-MatCont §8.1.5 values). Read the Delphi `Bifurcata.Codim2` (2,345 lines) and
-`Tests.Codim2` (2,153) first, and the Delphi CLAUDE.md on codim-2: the spec
-calls it the most error-prone derivation in the library. **Start with
-`docs/m4-briefing.md`** (what Delphi does, the tests, baselines, and five
-decisions to settle first).
+**M4 is done** (December 2026). The plan's next row is the **Review**: decide
+on stages 4-6 (periodic orbits, cycle bifurcations, automatic diagrams). The
+web app (M5) stays low priority: the focus is the library. Small follow-ups
+worth doing before or alongside that decision:
+
+- a range for a codim-2 curve's **second parameter** (`CurveRun` bounds only
+  the first; see "Numerical facts");
+- **closed-curve detection** on a codim-2 curve (MatCont stops a Hopf curve
+  that comes back on itself; ours runs to its bounds or point limit);
+- the **ZH normal form**, if an independent reference value turns up (the
+  plan's M4 row records why it was left out); the GH second Lyapunov
+  coefficient l2 has one (MatCont's catalytic oscillator prints it).
+
+`docs/m4-briefing.md` is now history; the plan's §8 and this file are the
+record.
 
 ## Progress
 
@@ -245,4 +251,17 @@ Derivatives, NormalForms and BranchSwitch ported, mutation-tested. All 25
 equilibrium baselines (now including `ant_pp2_switch`, first three branches)
 match **including normal forms** — every `a` and `l1` to 1e-3 with the same
 sign; the Brusselator's l1 = −1/2; PP2 reached by switching, to 1e-8.
-**Next: M4.**
+
+**M4 done** (December 2026): fold and Hopf curves in two parameters
+(minimally augmented, the Hopf curve on the bialternate product), CP/BT/ZH
+on fold curves and GH/BT/ZH/HH on Hopf curves, each confirmed from the
+spectrum; cusp `c` and BT `(a,b)`; switching at ZH and BT; `CurveRun` and
+`curve [--switch]`. Delphi `Tests.Codim2` ported and mutation-tested (new
+tests wherever a mutation survived: the Delphi suite's problems were
+symmetric or decoupled in several places); the three codim-2 baselines
+agree point for point; MatCont's catalytic oscillator to its six printed
+decimals, `c` and `(a,b)` to 3e-6. ZH normal form left out (no reference).
+Fixed on the way: fold-curve border seeding (Delphi's bootstrap), the
+Antimony Jacobian's accuracy (five-point), and branch-point crossing (the
+luck behind M3's PP2 result).
+**Next: the Review.**
