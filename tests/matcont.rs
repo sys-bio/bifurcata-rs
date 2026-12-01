@@ -185,9 +185,17 @@ fn the_fold_curve_matches_matcont() {
     let ours = all(&run.branches);
     let kinds: Vec<_> = ours.iter().map(|b| b.kind.abbreviation()).collect();
     assert_eq!(ours.len(), 3, "a cusp and two Bogdanov-Takens points, nothing else: {kinds:?}");
-    matches(&ours, &Printed { kind: BifurcationKind::Cusp, x: [0.035941, 0.352004, 0.451371, 1.006408, 0.355991] }, "CP");
-    matches(&ours, &Printed { kind: BifurcationKind::BogdanovTakens, x: [0.115909, 0.315467, 0.288437, 1.417627, 0.971397] }, "first BT");
-    matches(&ours, &Printed { kind: BifurcationKind::BogdanovTakens, x: [0.016337, 0.638410, 0.200456, 1.161199, 0.722340] }, "second BT");
+    let cp = matches(&ours, &Printed { kind: BifurcationKind::Cusp, x: [0.035941, 0.352004, 0.451371, 1.006408, 0.355991] }, "CP");
+    let bt1 = matches(&ours, &Printed { kind: BifurcationKind::BogdanovTakens, x: [0.115909, 0.315467, 0.288437, 1.417627, 0.971397] }, "first BT");
+    let bt2 = matches(&ours, &Printed { kind: BifurcationKind::BogdanovTakens, x: [0.016337, 0.638410, 0.200456, 1.161199, 0.722340] }, "second BT");
+    // The codim-2 normal forms (M4 step 9), against MatCont's printed c and
+    // (a, b). Signs included: our q0 orientation (largest component
+    // positive) gives MatCont's here; the convention-free content is a b > 0.
+    relative(cp.normal_form.get_or("c", 0.0), 3.627908e-01, 1e-4, "CP: c");
+    relative(bt1.normal_form.get_or("a", 0.0), 8.378438e-02, 1e-4, "first BT: a");
+    relative(bt1.normal_form.get_or("b", 0.0), 2.136279e+00, 1e-4, "first BT: b");
+    relative(bt2.normal_form.get_or("a", 0.0), -4.822577e-02, 1e-4, "second BT: a");
+    relative(bt2.normal_form.get_or("b", 0.0), -1.937637e+00, 1e-4, "second BT: b");
 }
 
 #[test]
@@ -206,6 +214,12 @@ fn the_hopf_curve_matches_matcont() {
         let omega = gh.normal_form.get_or("omega", 0.0);
         assert!((omega * omega - omega2).abs() <= 5e-7, "GH at q2 = {}: omega^2 = {:.7}, MatCont prints {omega2}", x[3], omega * omega);
     }
-    matches(&ours, &Printed { kind: BifurcationKind::BogdanovTakens, x: [0.115909, 0.315467, 0.288437, 1.417627, 0.971396] }, "first BT, Hopf side");
-    matches(&ours, &Printed { kind: BifurcationKind::BogdanovTakens, x: [0.016337, 0.638410, 0.200456, 1.161199, 0.722339] }, "second BT, Hopf side");
+    let h1 = matches(&ours, &Printed { kind: BifurcationKind::BogdanovTakens, x: [0.115909, 0.315467, 0.288437, 1.417627, 0.971396] }, "first BT, Hopf side");
+    let h2 = matches(&ours, &Printed { kind: BifurcationKind::BogdanovTakens, x: [0.016337, 0.638410, 0.200456, 1.161199, 0.722339] }, "second BT, Hopf side");
+    // The same BT normal forms from the Hopf side (MatCont prints them again,
+    // with last-digit differences of its own).
+    relative(h1.normal_form.get_or("a", 0.0), 8.378437e-02, 1e-4, "first BT, Hopf side: a");
+    relative(h1.normal_form.get_or("b", 0.0), 2.136280e+00, 1e-4, "first BT, Hopf side: b");
+    relative(h2.normal_form.get_or("a", 0.0), -4.822564e-02, 1e-4, "second BT, Hopf side: a");
+    relative(h2.normal_form.get_or("b", 0.0), -1.937633e+00, 1e-4, "second BT, Hopf side: b");
 }

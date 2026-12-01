@@ -1219,3 +1219,71 @@ fn curve_run_seeds_from_the_equilibrium_branch_and_traces_the_curve() {
     let e = fold.run().err().expect("no fold on the Brusselator's branch");
     assert!(e.detail.contains("no Fold was found"), "the failure names what was missing: {}", e.detail);
 }
+
+// ---- Codim-2 normal forms (M4 step 9) ----
+
+/// x' = l1 + l2 x - x^3 + x y,  y' = -y + 3 x^2. At the origin with l1 = l2 = 0
+/// this is a cusp: A = diag(0, -1), q = p = (1, 0), B(q,q) = (0, 6), so
+/// <p, B(q,q)> = 0. The centre manifold is y = 3 x^2 + ..., on which
+/// x' = -x^3 + 3 x^3 = 2 x^3: c = 2 exactly. The B(q, h2) term carries the +3;
+/// without it c would come out -1, so the term is tested by sign as well as
+/// by size.
+struct CuspWithSlave;
+
+impl BifurcationProblem for CuspWithSlave {
+    fn state_dim(&self) -> usize {
+        2
+    }
+    fn parameter_count(&self) -> usize {
+        2
+    }
+    fn residual(&self, u: &[f64], lambda: &[f64], r: &mut [f64]) {
+        let (x, y) = (u[0], u[1]);
+        r[0] = lambda[0] + lambda[1] * x - x * x * x + x * y;
+        r[1] = -y + 3.0 * x * x;
+    }
+    fn jacobian(&self, u: &[f64], lambda: &[f64], j: &mut Matrix) {
+        let (x, y) = (u[0], u[1]);
+        *j = Matrix::from_row_major(2, 2, &[lambda[1] - 3.0 * x * x + y, x, 6.0 * x, -1.0]);
+    }
+}
+
+#[test]
+fn cusp_coefficient_in_closed_form() {
+    use bifurcata::normal_forms::NormalFormCalculator;
+    // The cusp normal form itself: c = C(q,q,q)/6 = -6/6 = -1.
+    let c = NormalFormCalculator::new(&CuspNF).cusp(&[0.0], &[0.0, 0.0]).expect("cusp NF: c computed").c;
+    close(c, -1.0, 1e-6, "cusp normal form: c = -1");
+    // And with a slaved variable whose quadratic coupling feeds back: c = 2.
+    let c = NormalFormCalculator::new(&CuspWithSlave).cusp(&[0.0, 0.0], &[0.0, 0.0]).expect("cusp with slave: c computed").c;
+    close(c, 2.0, 1e-6, "cusp with a slaved variable: c = 3 - 1 = 2, the centre-manifold reduction");
+}
+
+#[test]
+fn bogdanov_takens_coefficients_in_closed_form() {
+    use bifurcata::normal_forms::NormalFormCalculator;
+    // x' = y, y' = b1 + b2 x + x^2 + x y at the origin: the normal form with
+    // a = 1 (the x^2 coefficient) and b = 1 (the x y coefficient). q0 = (1,0),
+    // q1 = (0,1), p1 = (0,1), p0 = (1,0): B(q0,q0) = (0,2), B(q0,q1) = (0,1).
+    let bt = NormalFormCalculator::new(&BogdanovTakensNF).bogdanov_takens(&[0.0, 0.0], &[0.0, 0.0]).expect("BT NF: (a, b) computed");
+    close(bt.a, 1.0, 1e-6, "BT normal form: a = 1");
+    close(bt.b, 1.0, 1e-6, "BT normal form: b = 1");
+    assert!((bt.q0[0] - 1.0).abs() < 1e-12 && bt.q0[1].abs() < 1e-12, "q0 = (1, 0), oriented: {:?}", bt.q0);
+}
+
+#[test]
+fn codim2_points_carry_their_normal_forms() {
+    // The located points on the curves carry the coefficients: the BT normal
+    // form's fold curve meets its BT at the origin with (a, b) = (1, 1), and
+    // the cusp normal form's fold curve its cusp with c = -1.
+    let opts = ContinuationOptions { parameter_min: -1.5, parameter_max: 1.5, max_points: 600, ..ContinuationOptions::default() };
+    let branch = run_fold_curve(BogdanovTakensNF, &[0.25, -1.0], &[0.5, 0.0], (-1.0, 0.25), 1, opts, "BT normal form");
+    let bt = branch.bifurcations.iter().find(|b| b.kind == BifurcationKind::BogdanovTakens).expect("the BT");
+    close(bt.normal_form.get_or("a", 0.0), 1.0, 1e-4, "the located BT: a = 1");
+    close(bt.normal_form.get_or("b", 0.0), 1.0, 1e-4, "the located BT: b = 1");
+    let opts = ContinuationOptions { parameter_min: -0.5, parameter_max: 1.5, max_points: 600, ..ContinuationOptions::default() };
+    let u_star = (1.0f64 / 3.0).sqrt();
+    let branch = run_fold_curve(CuspNF, &[0.0, 1.0], &[u_star], (1.0, -2.0 * u_star.powi(3)), -1, opts, "cusp normal form");
+    let cp = branch.bifurcations.iter().find(|b| b.kind == BifurcationKind::Cusp).expect("the cusp");
+    close(cp.normal_form.get_or("c", 0.0), -1.0, 1e-4, "the located cusp: c = -1");
+}

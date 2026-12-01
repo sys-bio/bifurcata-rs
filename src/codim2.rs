@@ -501,6 +501,34 @@ impl<P: BifurcationProblem> FoldCurveSystem<P> {
     }
 }
 
+/// The cusp coefficient c into a located cusp's normal form. A failure
+/// leaves the point reported (the location rests on the fold coefficient and
+/// the spectrum) with the reason in its detail.
+fn add_cusp_coefficient<P: BifurcationProblem>(problem: &P, u: &[f64], lambda: &[f64], info: &mut BifurcationInfo) {
+    match NormalFormCalculator::new(problem).cusp(u, lambda) {
+        Ok(cp) => {
+            info.normal_form.set("c", cp.c);
+            info.detail.push_str(&format!("; cusp coefficient c = {:.6}", cp.c));
+        }
+        Err(e) => info.detail.push_str(&format!("; the cusp coefficient could not be computed ({e})")),
+    }
+}
+
+/// The Bogdanov-Takens coefficients (a, b) into a located BT's normal form,
+/// with the same treatment of a failure. The confidence rises to a
+/// coefficient when they are found.
+fn add_bt_coefficients<P: BifurcationProblem>(problem: &P, u: &[f64], lambda: &[f64], info: &mut BifurcationInfo) {
+    match NormalFormCalculator::new(problem).bogdanov_takens(u, lambda) {
+        Ok(bt) => {
+            info.normal_form.set("a", bt.a);
+            info.normal_form.set("b", bt.b);
+            info.confidence = Confidence::Coefficient;
+            info.detail.push_str(&format!("; normal form (a, b) = ({:.6}, {:.6})", bt.a, bt.b));
+        }
+        Err(e) => info.detail.push_str(&format!("; the normal form could not be computed ({e})")),
+    }
+}
+
 /// Test-function slots on a fold curve.
 const TF_CUSP: usize = 0;
 const TF_BT: usize = 1;
@@ -630,6 +658,7 @@ impl<P: BifurcationProblem> DefiningSystem for FoldCurveSystem<P> {
                 info.normal_form.set("a", a);
                 info.confidence = Confidence::Coefficient;
                 info.detail = format!("cusp: the fold coefficient a = {a:.3e} vanishes, so the two folds meeting here annihilate");
+                add_cusp_coefficient(self.functional.borrow().problem(), &x[..self.frame.n], &self.lambda_at(x), &mut info);
             }
             TF_BT => {
                 // A genuine BT has a DOUBLE zero; otherwise the null vectors
@@ -645,6 +674,7 @@ impl<P: BifurcationProblem> DefiningSystem for FoldCurveSystem<P> {
                     "Bogdanov-Takens: a double zero eigenvalue (moduli {smallest:.3e} and {second:.3e}), with the null vectors orthogonal to {:.3e}",
                     nv.inner
                 );
+                add_bt_coefficients(self.functional.borrow().problem(), &x[..self.frame.n], &self.lambda_at(x), &mut info);
             }
             TF_ZH => {
                 // Three possible causes of a bialternate zero, in turn.
@@ -1172,6 +1202,7 @@ impl<P: BifurcationProblem> DefiningSystem for HopfCurveSystem<P> {
                     "Bogdanov-Takens: the imaginary pair has collapsed to a double zero (pair product = {:.3e}, smallest modulus = {smallest:.3e}). Beyond this point the curve carries neutral saddles rather than Hopf points.",
                     pair.product
                 );
+                add_bt_coefficients(self.functional.borrow().problem(), &x[..self.frame.n], &self.lambda_at(x), &mut info);
             }
             TFH_ZH => {
                 // det F_u = 0: a zero-Hopf if the imaginary pair is still there,

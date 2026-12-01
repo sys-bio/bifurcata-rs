@@ -54,7 +54,10 @@ no callback-only access) so they cross that boundary easily.
   F along a direction, the forms B and C by polarisation (real and complex),
   and `find_hidden_conservation`.
 - `src/normal_forms.rs` — `NormalFormCalculator`: the fold coefficient `a` and
-  the first Lyapunov coefficient `l1` (and `l1_matcont()` = l1·ω).
+  the first Lyapunov coefficient `l1` (and `l1_matcont()` = l1·ω); since M4
+  the cusp coefficient `c` and the Bogdanov-Takens `(a, b)` (Kuznetsov 8.7,
+  MatCont's conventions; the BT Jordan chain from bordered solves, not
+  eigenvectors), recorded on located CP and BT points.
 - `src/branch_switch.rs` — `BranchSwitcher`: the algebraic branching equation
   and the checked first step onto the other branch.
 - `src/codim2.rs` — codimension-2 (M4): `BorderedFunctional` (the fold's g)
@@ -184,6 +187,14 @@ no callback-only access) so they cross that boundary easily.
   fold the state is the poorly determined direction (the parameter varies
   quadratically along it); ours satisfies the fold system F = 0, g = 0 to
   1e-8, which the test checks.
+- **CP and BT normal forms match MatCont** (M4 step 9): c = 0.3627887
+  against 0.3627908, both BT (a, b) to 3e-6, signs included (our q0
+  orientation gives MatCont's there; a b is the convention-free part). The
+  two kinds of test cover each other: closed forms (c = -1, c = 2 through
+  the B(q,h2) term, BT (a, b) = (1, 1)) catch the cusp formula; MatCont
+  catches the BT normalisation (p0's scaling and orthogonality), which the
+  BT normal form makes vacuous. ZH coefficients are not computed: no
+  independent value to check them against.
 - **`CurveRun` bounds only its first parameter.** The catalytic oscillator's
   fold curve runs off to k -> infinity while q2 levels out, so it ends only
   at the point limit. A range for the second parameter is worth adding.
