@@ -3,6 +3,16 @@
 A pure-Rust rewrite of the Delphi bifurcation library **Bifurcata**, crate
 name `bifurcata`. https://github.com/sys-bio/bifurcata-rs
 
+## Direction (December 2026)
+
+The focus is the crate as a **reusable library**, used by websim's web app
+and by desktop applications alike. websim's Bifurcation view was a test run
+of that (it worked) and is now low priority. Keep the API free of any one
+front end's needs; numerical functionality (M4 next) comes before app work.
+A **separate project** wraps this crate in a C API; that wrapper lives there,
+not here. Keep public results as owned plain data (no borrowed lifetimes,
+no callback-only access) so they cross that boundary easily.
+
 ## Sources of truth
 
 - **The plan and its progress**: `docs/bifurcation-rust-plan.md` in websim
@@ -134,7 +144,8 @@ name `bifurcata`. https://github.com/sys-bio/bifurcata-rs
 
 ## Next session
 
-**M4**: codimension-2 fold and Hopf curves, CP/BT/ZH/GH/HH detection, CP/BT/ZH
+**M4**, the new numerics, comes first; the web app (M5) has lower priority
+(December 2026). **M4**: codimension-2 fold and Hopf curves, CP/BT/ZH/GH/HH detection, CP/BT/ZH
 normal forms, the `curve` command; exit criteria in the plan's §8
 (`Tests.Codim2` ported; the `bistable_fold` and `lorenz84_hopf` baselines;
 MatCont §8.1.5 values). Read the Delphi `Bifurcata.Codim2` (2,345 lines) and
