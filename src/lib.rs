@@ -20,6 +20,7 @@ pub mod antimony;
 pub mod bialternate;
 pub mod bordered;
 pub mod branch_switch;
+pub mod codim2;
 pub mod complex;
 pub mod continuation;
 pub mod derivatives;
