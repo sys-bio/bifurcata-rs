@@ -14,3 +14,14 @@ websim-model = { git = "https://github.com/sys-bio/websim", optional = true }
 
 [features]
 antimony = ["dep:websim-model"]
+
+# Optimised even in debug builds, overflow checks and debug assertions kept:
+# the periodic-orbit tests factor matrices of a few hundred rows thousands of
+# times (our own LU in linalg.rs), which took 80-90 s unoptimised against
+# under a second optimised. Applies to builds of this repository only; a
+# crate depending on bifurcata uses its own profiles.
+[profile.dev]
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 3

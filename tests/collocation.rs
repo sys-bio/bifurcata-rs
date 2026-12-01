@@ -16,8 +16,11 @@
 //! must integrate exactly to its order, because an error there gives a solve
 //! that converges neatly to slightly the wrong answer.
 
-use bifurcata::collocation::{GaussRule, LagrangeBasis, PeriodicOrbitSystem};
+use bifurcata::collocation::{GaussRule, LagrangeBasis, PeriodicOrbitCurve, PeriodicOrbitSystem, start_cycle_at_hopf};
+use bifurcata::continuation::{ContinuationEngine, ContinuationOptions, DefiningSystem};
 use bifurcata::matrix::Matrix;
+use bifurcata::test_problems::Brusselator;
+use bifurcata::types::CurvePoint;
 use bifurcata::newton::{NewtonOptions, NewtonSolver, NonlinearSystem};
 use bifurcata::problem::BifurcationProblem;
 
@@ -201,4 +204,142 @@ fn refinement_improves_the_answer() {
     let ((n0, e0), (n1, e1)) = (errors[0], errors[errors.len() - 1]);
     let order = (e0 / e1).ln() / (n1 as f64 / n0 as f64).ln();
     assert!(order > 6.0, "the observed order of convergence is {order:.2}: the 2m = 8 superconvergence of collocation at Gauss points, not the m + 1 = 5 of a degree-m interpolant");
+}
+
+// ---- Collocation: continuing a periodic orbit ----
+
+/// The defining system's Jacobian against central differences of its own
+/// residual: the corrector converges with a wrong Jacobian, so a branch that
+/// looks right proves nothing until the derivative is known to be right.
+fn check_def_jacobian(sys: &dyn DefiningSystem, x: &[f64], what: &str) {
+    let n = sys.system_dim();
+    let mut dg = Matrix::zeros(n - 1, n);
+    sys.jacobian(x, &mut dg);
+    let (mut worst, mut at) = (0.0, (0, 0));
+    let (mut rp, mut rm) = (vec![0.0; n - 1], vec![0.0; n - 1]);
+    for col in 0..n {
+        let h = 1e-7 * x[col].abs().max(1.0);
+        let (mut xp, mut xm) = (x.to_vec(), x.to_vec());
+        xp[col] += h;
+        xm[col] -= h;
+        sys.residual(&xp, &mut rp);
+        sys.residual(&xm, &mut rm);
+        for row in 0..n - 1 {
+            let d = (dg[(row, col)] - (rp[row] - rm[row]) / (2.0 * h)).abs();
+            if d > worst {
+                worst = d;
+                at = (row, col);
+            }
+        }
+    }
+    assert!(worst < 1e-5, "{what}: the defining-system Jacobian matches central differences of its residual (worst |diff| = {worst:.3e} at row {}, column {})", at.0, at.1);
+}
+
+#[test]
+fn continuing_a_periodic_orbit() {
+    // The Hopf normal form's whole cycle BRANCH is closed form: for every
+    // mu > 0 a circle of radius sqrt(mu), period 2 pi / omega independent of
+    // mu. Every accepted point has an exact target, so a drifting branch, or
+    // one collapsing onto the trivial constant solution, shows at once.
+    let exact_t = 2.0 * std::f64::consts::PI / OMEGA;
+    let opts = ContinuationOptions { parameter_min: 0.01, parameter_max: 1.0, max_points: 400, ..ContinuationOptions::default() };
+    let curve = PeriodicOrbitCurve::new(HopfCircle, &[0.04, OMEGA], 0, 20, 4).unwrap();
+    // Start at mu = 0.04, where the exact radius is 0.2.
+    let x0 = curve.predict_from_hopf(&[0.0, 0.0], &[1.0, 0.0], &[0.0, -1.0], OMEGA, 0.2, 0.04);
+    curve.set_auto_phase(false);
+    check_def_jacobian(&curve, &x0, "periodic orbit");
+    curve.set_auto_phase(true);
+    let mut engine = ContinuationEngine::new(&curve, opts);
+    engine.initialise(&x0, 1).expect("the cycle branch initialised from the small-amplitude predictor");
+    engine.run();
+    let branch = engine.into_branch();
+    assert!(branch.points.len() > 20, "the cycle branch was continued ({} points)", branch.points.len());
+    let (lo, hi) = branch.points.iter().map(|p| p.lambda[0]).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    assert!(hi - lo > 0.5, "over a real span of mu ({lo:.4} to {hi:.4})");
+    let (mut wr, mut wt, mut smallest) = (0.0f64, 0.0f64, f64::INFINITY);
+    for p in branch.points.iter().filter(|p| p.lambda[0] > 0.0) {
+        // u is the orbit at t = 0, so its distance from the origin is the radius.
+        let r = (p.u[0] * p.u[0] + p.u[1] * p.u[1]).sqrt();
+        wr = wr.max((r - p.lambda[0].sqrt()).abs());
+        wt = wt.max((p.period - exact_t).abs());
+        smallest = smallest.min(r);
+        // The orbit's range is the circle's, to the node spacing.
+        for i in 0..2 {
+            let ok = (p.u_max[i] - p.lambda[0].sqrt()).abs() < 1e-3 && (p.u_min[i] + p.lambda[0].sqrt()).abs() < 1e-3;
+            assert!(ok, "the range of u[{i}] is +/- sqrt(mu): {:?} {:?} at mu = {}", p.u_min, p.u_max, p.lambda[0]);
+        }
+    }
+    assert!(wr < 1e-7, "the orbit radius is sqrt(mu) at every point (worst |diff| = {wr:.3e})");
+    assert!(wt < 1e-7, "and the period stays at 2 pi / omega throughout (worst |diff| = {wt:.3e})");
+    assert!(smallest > 0.05, "and no point collapsed onto the trivial constant solution (smallest radius {smallest:.3e})");
+}
+
+// ---- Collocation: a cycle branch from a located Hopf point ----
+
+#[test]
+fn a_cycle_branch_from_a_located_hopf_point() {
+    // The Brusselator's Hopf is at B = 1 + A^2 with omega = A at (A, B/A).
+    // The cycle has no closed form, so the checks are what must hold for any
+    // branch from a supercritical Hopf: the period at onset is 2 pi / omega,
+    // and the amplitude grows like sqrt(B - B_Hopf), a statement about the
+    // branch SHAPE that a mis-scaled period or a wrong phase condition does
+    // not reproduce.
+    let (a, b_hopf, omega) = (1.0, 2.0, 1.0);
+    let opts = ContinuationOptions { parameter_min: b_hopf - 0.05, parameter_max: b_hopf + 1.2, max_points: 400, ..ContinuationOptions::default() };
+    let hopf = CurvePoint { u: Brusselator::equilibrium(a, b_hopf).to_vec(), lambda: vec![a, b_hopf], ..Default::default() };
+    let (curve, x0) = start_cycle_at_hopf(Brusselator, &hopf, 1, 0.05, 20, 4).expect("the cycle predicted at the Hopf point");
+    close(curve.start_amplitude(), 0.1, 1e-12, "the predictor peak-to-peak amplitude is twice the radius asked for");
+    let mut engine = ContinuationEngine::new(&curve, opts);
+    engine.initialise(&x0, 1).expect("the cycle branch started");
+    engine.run();
+    // The phase reference follows the branch: after the run it is the last
+    // accepted orbit (a stale one still pins the phase on a branch this tame,
+    // so nothing else here notices; found by mutation).
+    let last = engine.current_x().to_vec();
+    let mut fresh = PeriodicOrbitSystem::new(Brusselator, &[a, last[last.len() - 1]], 20, 4).unwrap();
+    fresh.set_reference(&last[..last.len() - 1]);
+    let (held, expected) = (curve.orbit().reference_derivative().unwrap().to_vec(), fresh.reference_derivative().unwrap().to_vec());
+    let d = held.iter().zip(&expected).map(|(p, q)| (p - q).abs()).fold(0.0, f64::max);
+    assert!(d < 1e-12, "the phase reference is the last accepted orbit (max |diff| = {d:.3e})");
+    let branch = engine.into_branch();
+    assert!(branch.points.len() > 20, "{} cycle points", branch.points.len());
+    close(branch.points[0].period, 2.0 * std::f64::consts::PI / omega, 2e-2, "the period at onset is 2 pi / omega");
+    let amp = |p: &CurvePoint| ((p.u[0] - a).powi(2) + (p.u[1] - b_hopf / a).powi(2)).sqrt();
+    let first_past = |d: f64| branch.points.iter().find(|p| p.lambda[1] - b_hopf > d).map(|p| (amp(p), p.lambda[1] - b_hopf));
+    let ((a1, d1), (a2, d2)) = (first_past(0.10).expect("reached B - Bh = 0.1"), first_past(0.40).expect("reached B - Bh = 0.4"));
+    let ratio = (a2 / a1) / (d2 / d1).sqrt();
+    assert!((ratio - 1.0).abs() < 0.15, "the amplitude grows like sqrt(B - B_Hopf): ratio {ratio:.4} (amplitudes {a1:.4}, {a2:.4} at {d1:.4}, {d2:.4})");
+    let largest = branch.points.iter().map(amp).fold(0.0, f64::max);
+    assert!(largest > 0.3, "the cycle grows to a real amplitude ({largest:.4}), so the branch is not the equilibrium in disguise");
+    assert!(curve.largest_amplitude_seen() > 0.3, "and the curve kept track of the largest it saw");
+}
+
+#[test]
+fn cycle_points_in_the_output_schema() {
+    // Not in the Delphi suite: a cycle point serialises as Delphi writes one
+    // (its period, its range, and an unstable dimension of -1, "not known")
+    // and loads back with period and range intact.
+    use bifurcata::serialise::{RunMetadata, SerialiseOptions, load_run, run_to_json_string};
+    let opts = ContinuationOptions { parameter_min: 0.01, parameter_max: 0.2, max_points: 5, ..ContinuationOptions::default() };
+    let curve = PeriodicOrbitCurve::new(HopfCircle, &[0.04, OMEGA], 0, 20, 4).unwrap();
+    let x0 = curve.predict_from_hopf(&[0.0, 0.0], &[1.0, 0.0], &[0.0, -1.0], OMEGA, 0.2, 0.04);
+    let mut engine = ContinuationEngine::new(&curve, opts.clone());
+    engine.initialise(&x0, 1).unwrap();
+    engine.run();
+    let branch = engine.into_branch();
+    let meta = RunMetadata {
+        model_name: "hopf".into(),
+        state_names: vec!["x".into(), "y".into()],
+        independent_count: 2,
+        active_parameter_names: vec!["mu".into()],
+        active_parameter_indices: vec![0],
+        ..Default::default()
+    };
+    let text = run_to_json_string(std::slice::from_ref(&branch), &meta, &opts, &SerialiseOptions::default());
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["branches"][0]["points"][2]["unstableDim"], -1, "a cycle unstable dimension is written as -1");
+    let loaded = load_run(&text).unwrap();
+    let (a, b) = (&branch.points[2], &loaded.branches[0].points[2]);
+    assert_eq!(a.period, b.period, "the period round-trips");
+    assert_eq!((&a.u_min, &a.u_max), (&b.u_min, &b.u_max), "and the range");
 }

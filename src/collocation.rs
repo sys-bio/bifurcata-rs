@@ -39,10 +39,14 @@
 //! **Node order.** Unknowns are node-major: node k's state is
 //! `x[k n .. (k+1) n]`, and T is last.
 
+use std::cell::{Cell, RefCell};
+
+use crate::continuation::DefiningSystem;
+use crate::linalg::eigen;
 use crate::matrix::Matrix;
 use crate::newton::NonlinearSystem;
 use crate::problem::BifurcationProblem;
-use crate::types::{SolveCode, SolveStatus};
+use crate::types::{BifurcationInfo, BifurcationKind, CurvePoint, SolveCode, SolveStatus};
 
 /// Gauss-Legendre nodes and weights on [0, 1].
 #[derive(Clone, Debug, PartialEq)]
@@ -435,4 +439,251 @@ impl<P: BifurcationProblem> NonlinearSystem for PeriodicOrbitSystem<P> {
             }
         }
     }
+}
+
+// ---- Cycle branches: continuation in one parameter (section 7) ------------------
+
+/// A periodic orbit continued in ONE parameter. The unknowns are the
+/// collocation unknowns with the active parameter appended,
+/// x = (node values, T, lambda_active), so N = n (nint m + 1) + 2 and the
+/// equations (collocation, periodicity, phase) number N - 1: the shape
+/// [`DefiningSystem`] wants, continued by the same engine as everything else.
+///
+/// **Arclength is what makes this work.** The square system at a fixed
+/// parameter has the trivial constant orbit as a competing solution, always
+/// there and a strong attractor; a step of prescribed arclength cannot land
+/// on it.
+///
+/// **The phase reference moves**: it is re-pointed at the accepted point
+/// (`point_accepted`), between corrector steps and never inside one.
+pub struct PeriodicOrbitCurve<P: BifurcationProblem> {
+    orbit: RefCell<PeriodicOrbitSystem<P>>,
+    active: usize,
+    n: usize,
+    nodes: usize,
+    auto_phase: Cell<bool>,
+    largest_amplitude: Cell<f64>,
+    /// Peak-to-peak amplitude of the predictor when the branch was started at
+    /// a Hopf point; 0 otherwise.
+    start_amplitude: Cell<f64>,
+}
+
+impl<P: BifurcationProblem> PeriodicOrbitCurve<P> {
+    /// Continue cycles of `problem` in parameter `active`, the others held at
+    /// `lambda0`, on `nint` intervals of `m` collocation points.
+    pub fn new(problem: P, lambda0: &[f64], active: usize, nint: usize, m: usize) -> Result<Self, SolveStatus> {
+        if active >= lambda0.len() {
+            return Err(SolveStatus::fail(SolveCode::InvalidInput, format!("cycle branch: active parameter {active} is out of range ({} parameters)", lambda0.len())));
+        }
+        let orbit = PeriodicOrbitSystem::new(problem, lambda0, nint, m)?;
+        let (n, nodes) = (orbit.state_dim(), orbit.node_count());
+        Ok(Self {
+            orbit: RefCell::new(orbit),
+            active,
+            n,
+            nodes,
+            auto_phase: Cell::new(true),
+            largest_amplitude: Cell::new(0.0),
+            start_amplitude: Cell::new(0.0),
+        })
+    }
+
+    /// The orbit system (mesh, reference, node layout).
+    pub fn orbit(&self) -> std::cell::Ref<'_, PeriodicOrbitSystem<P>> {
+        self.orbit.borrow()
+    }
+
+    pub fn state_dim(&self) -> usize {
+        self.n
+    }
+
+    /// The orbit's unknowns within x (node values and T).
+    fn inner<'a>(&self, x: &'a [f64]) -> &'a [f64] {
+        &x[..self.n * self.nodes + 1]
+    }
+
+    fn parameter(&self, x: &[f64]) -> f64 {
+        x[self.n * self.nodes + 1]
+    }
+
+    /// Move the orbit system's parameters to x's.
+    fn sync_lambda(&self, x: &[f64]) {
+        let mut orbit = self.orbit.borrow_mut();
+        let mut l = orbit.lambda().to_vec();
+        l[self.active] = self.parameter(x);
+        orbit.set_lambda(&l);
+    }
+
+    pub fn period_of(&self, x: &[f64]) -> f64 {
+        x[self.n * self.nodes]
+    }
+
+    /// Peak-to-peak over all nodes and components: how big the orbit is,
+    /// without needing a centre.
+    pub fn amplitude_of(&self, x: &[f64]) -> f64 {
+        (0..self.n)
+            .map(|i| {
+                let values = (0..self.nodes).map(|k| x[k * self.n + i]);
+                let (lo, hi) = values.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+                hi - lo
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// The largest amplitude accepted so far on this branch.
+    pub fn largest_amplitude_seen(&self) -> f64 {
+        self.largest_amplitude.get()
+    }
+
+    /// The predictor's peak-to-peak amplitude if the branch started at a Hopf
+    /// point, else 0. Orbits that small are the Hopf itself, not cycles.
+    pub fn start_amplitude(&self) -> f64 {
+        self.start_amplitude.get()
+    }
+
+    /// Re-point the phase reference at each accepted point (on by default).
+    /// Off holds the residual fixed, as a Jacobian check needs.
+    pub fn set_auto_phase(&self, on: bool) {
+        self.auto_phase.set(on);
+    }
+
+    /// The small-amplitude predictor of section 7.6, packed for the engine:
+    /// a circle around `centre` in the plane of q = q_re + i q_im (the
+    /// eigenvector for +i omega), of the given amplitude, period 2 pi / omega,
+    /// at parameter value `value`. Adopted as the phase reference.
+    pub fn predict_from_hopf(&self, centre: &[f64], q_re: &[f64], q_im: &[f64], omega: f64, amplitude: f64, value: f64) -> Vec<f64> {
+        let mut x = self.orbit.borrow_mut().guess_from_circle(centre, q_re, q_im, amplitude, 2.0 * std::f64::consts::PI / omega);
+        x.push(value);
+        x
+    }
+}
+
+impl<P: BifurcationProblem> DefiningSystem for PeriodicOrbitCurve<P> {
+    fn system_dim(&self) -> usize {
+        self.n * self.nodes + 2
+    }
+
+    /// The index of the parameter in x - NOT in the model's parameter list.
+    /// (Delphi returned the model index once, and the engine bounds-checked a
+    /// node value as the parameter: one step, then "parameter bound".)
+    fn active_parameter_index(&self) -> usize {
+        self.n * self.nodes + 1
+    }
+
+    fn residual(&self, x: &[f64], g: &mut [f64]) {
+        self.sync_lambda(x);
+        self.orbit.borrow().residual(self.inner(x), g);
+    }
+
+    fn jacobian(&self, x: &[f64], dg: &mut Matrix) {
+        self.sync_lambda(x);
+        let orbit = self.orbit.borrow();
+        let rows = self.system_dim() - 1;
+        let mut square = Matrix::zeros(rows, rows);
+        orbit.jacobian(self.inner(x), &mut square);
+        dg.resize_zeroed(rows, rows + 1);
+        for j in 0..rows {
+            for i in 0..rows {
+                dg[(i, j)] = square[(i, j)];
+            }
+        }
+        // The parameter column: only the collocation rows contain lambda,
+        // as -T dF/dlambda at each collocation point.
+        let t_period = self.period_of(x);
+        let mut dfdp = vec![0.0; self.n];
+        let mut row = 0;
+        for j in 0..orbit.intervals() {
+            for c in 0..orbit.collocation_points() {
+                let (xv, _) = orbit.state_at(x, j, c);
+                orbit.problem().parameter_derivative(&xv, orbit.lambda(), self.active, &mut dfdp);
+                for v in &dfdp {
+                    dg[(row, rows)] = -t_period * v;
+                    row += 1;
+                }
+            }
+        }
+    }
+
+    fn test_function_count(&self) -> usize {
+        0
+    }
+
+    fn test_functions(&self, _x: &[f64], _tau: &[f64], _psi: &mut [f64]) {}
+
+    fn test_function_kind(&self, _i: usize) -> BifurcationKind {
+        BifurcationKind::None
+    }
+
+    fn process_singularity(&self, i: usize, _x: &[f64], _tau: &[f64]) -> Result<BifurcationInfo, String> {
+        Err(format!("cycle branch: unknown test function {i}"))
+    }
+
+    /// `u` is the orbit at t = 0, so a cycle point has an equilibrium point's
+    /// shape and anything that plots one can plot the other; `period`,
+    /// `u_min` and `u_max` describe the orbit independently of its phase
+    /// (what a diagram of cycles plots). No spectrum: F_u at one point of the
+    /// orbit is not what stability of a cycle means (that is the Floquet
+    /// multipliers), so the unstable dimension is written as "not known".
+    fn decode(&self, x: &[f64]) -> CurvePoint {
+        self.sync_lambda(x);
+        let orbit = self.orbit.borrow();
+        let n = self.n;
+        let mut p = CurvePoint { u: x[..n].to_vec(), lambda: orbit.lambda().to_vec(), period: self.period_of(x), ..Default::default() };
+        p.u_min = vec![f64::INFINITY; n];
+        p.u_max = vec![f64::NEG_INFINITY; n];
+        for k in 0..self.nodes {
+            for i in 0..n {
+                p.u_min[i] = p.u_min[i].min(x[k * n + i]);
+                p.u_max[i] = p.u_max[i].max(x[k * n + i]);
+            }
+        }
+        p
+    }
+
+    fn point_accepted(&self, x: &[f64]) {
+        self.largest_amplitude.set(self.largest_amplitude.get().max(self.amplitude_of(x)));
+        if self.auto_phase.get() {
+            self.orbit.borrow_mut().set_reference(self.inner(x));
+        }
+    }
+}
+
+/// Start a cycle branch at a located Hopf point: the eigenvector q for the
+/// eigenvalue with POSITIVE imaginary part nearest the axis (which fixes the
+/// direction of travel; its conjugate gives a negative period), normalised
+/// so the predicted circle has the requested `amplitude` whatever the
+/// eigensolver's scaling, at the Hopf's parameter value (the corrector moves
+/// it). q's phase is arbitrary and the phase condition fixes it. The
+/// amplitude is the caller's: a numerically comfortable one depends on the
+/// model's state scale (Delphi's harness uses a hundredth of the largest
+/// state at the Hopf, at least 1e-4).
+pub fn start_cycle_at_hopf<P: BifurcationProblem>(
+    problem: P,
+    hopf: &CurvePoint,
+    active: usize,
+    amplitude: f64,
+    nint: usize,
+    m: usize,
+) -> Result<(PeriodicOrbitCurve<P>, Vec<f64>), SolveStatus> {
+    let n = problem.state_dim();
+    let mut a = Matrix::zeros(n, n);
+    problem.jacobian(&hopf.u, &hopf.lambda, &mut a);
+    let e = eigen(&a, false, true).map_err(|s| SolveStatus::fail(s.code, format!("the eigenvectors could not be computed at the Hopf point: {}", s.detail)))?;
+    let k = (0..e.values.len())
+        .filter(|&k| e.values[k].im > 0.0)
+        .min_by(|&a, &b| e.values[a].re.abs().total_cmp(&e.values[b].re.abs()))
+        .ok_or_else(|| SolveStatus::fail(SolveCode::InvalidInput, "there is no eigenvalue pair with nonzero imaginary part here, so this is not a Hopf point"))?;
+    let omega = e.values[k].im;
+    let q = &e.right[k];
+    let scale = q.iter().map(|z| z.re * z.re + z.im * z.im).sum::<f64>().sqrt();
+    if scale == 0.0 {
+        return Err(SolveStatus::fail(SolveCode::LinAlgError, "the critical eigenvector is zero"));
+    }
+    let q_re: Vec<f64> = q.iter().map(|z| z.re / scale).collect();
+    let q_im: Vec<f64> = q.iter().map(|z| z.im / scale).collect();
+    let curve = PeriodicOrbitCurve::new(problem, &hopf.lambda, active, nint, m)?;
+    let x0 = curve.predict_from_hopf(&hopf.u, &q_re, &q_im, omega, amplitude, hopf.lambda[active]);
+    // Peak-to-peak: twice the requested radius.
+    curve.start_amplitude.set(2.0 * amplitude.abs());
+    Ok((curve, x0))
 }
