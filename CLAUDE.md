@@ -150,8 +150,9 @@ normal forms, the `curve` command; exit criteria in the plan's §8
 (`Tests.Codim2` ported; the `bistable_fold` and `lorenz84_hopf` baselines;
 MatCont §8.1.5 values). Read the Delphi `Bifurcata.Codim2` (2,345 lines) and
 `Tests.Codim2` (2,153) first, and the Delphi CLAUDE.md on codim-2: the spec
-calls it the most error-prone derivation in the library. A briefing like
-`docs/m2-briefing.md` would be worth writing before starting.
+calls it the most error-prone derivation in the library. **Start with
+`docs/m4-briefing.md`** (what Delphi does, the tests, baselines, and five
+decisions to settle first).
 
 ## Progress
 
