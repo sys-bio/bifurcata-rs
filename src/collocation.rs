@@ -42,11 +42,12 @@
 use std::cell::{Cell, RefCell};
 
 use crate::continuation::DefiningSystem;
-use crate::linalg::eigen;
+use crate::complex::{Complex, cx};
+use crate::linalg::{Lu, eigen, eigenvalues};
 use crate::matrix::Matrix;
 use crate::newton::NonlinearSystem;
 use crate::problem::BifurcationProblem;
-use crate::types::{BifurcationInfo, BifurcationKind, CurvePoint, SolveCode, SolveStatus};
+use crate::types::{BifurcationInfo, BifurcationKind, Confidence, CurvePoint, SolveCode, SolveStatus};
 
 /// Gauss-Legendre nodes and weights on [0, 1].
 #[derive(Clone, Debug, PartialEq)]
@@ -466,6 +467,13 @@ pub struct PeriodicOrbitCurve<P: BifurcationProblem> {
     /// Peak-to-peak amplitude of the predictor when the branch was started at
     /// a Hopf point; 0 otherwise.
     start_amplitude: Cell<f64>,
+    /// Orbits smaller than this fraction of the largest seen are the branch
+    /// shrinking onto an equilibrium: nothing is reported on them.
+    min_amplitude_fraction: Cell<f64>,
+    /// Orbits within this factor of the Hopf predictor's amplitude are the
+    /// Hopf itself, where every test function fires.
+    origin_factor: Cell<f64>,
+    last_trivial_error: Cell<f64>,
 }
 
 impl<P: BifurcationProblem> PeriodicOrbitCurve<P> {
@@ -485,6 +493,9 @@ impl<P: BifurcationProblem> PeriodicOrbitCurve<P> {
             auto_phase: Cell::new(true),
             largest_amplitude: Cell::new(0.0),
             start_amplitude: Cell::new(0.0),
+            min_amplitude_fraction: Cell::new(1e-3),
+            origin_factor: Cell::new(3.0),
+            last_trivial_error: Cell::new(f64::NAN),
         })
     }
 
@@ -539,6 +550,26 @@ impl<P: BifurcationProblem> PeriodicOrbitCurve<P> {
     /// point, else 0. Orbits that small are the Hopf itself, not cycles.
     pub fn start_amplitude(&self) -> f64 {
         self.start_amplitude.get()
+    }
+
+    /// The fraction of the largest amplitude seen below which an orbit counts
+    /// as the branch shrinking onto an equilibrium (default 1e-3; relative,
+    /// because units differ between models). Zero shows everything, which is
+    /// worth doing when a branch behaves oddly.
+    pub fn set_min_amplitude_fraction(&self, f: f64) {
+        self.min_amplitude_fraction.set(f);
+    }
+
+    /// The trivial multiplier's distance from 1 at the last test-function
+    /// evaluation: the accuracy diagnostic of section 7.5.
+    pub fn trivial_multiplier_error(&self) -> f64 {
+        self.last_trivial_error.get()
+    }
+
+    /// The Floquet multipliers of the cycle at x, and the trivial one's error.
+    pub fn multipliers_at(&self, x: &[f64]) -> Result<(Vec<Complex>, f64), String> {
+        self.sync_lambda(x);
+        floquet_multipliers(&self.orbit.borrow(), self.inner(x))
     }
 
     /// Re-point the phase reference at each accepted point (on by default).
@@ -605,17 +636,119 @@ impl<P: BifurcationProblem> DefiningSystem for PeriodicOrbitCurve<P> {
     }
 
     fn test_function_count(&self) -> usize {
-        0
+        4
     }
 
-    fn test_functions(&self, _x: &[f64], _tau: &[f64], _psi: &mut [f64]) {}
-
-    fn test_function_kind(&self, _i: usize) -> BifurcationKind {
-        BifurcationKind::None
+    /// LPC is the tangent's parameter component (the branch turning, as for
+    /// an equilibrium fold); PD, NS and BPC come from the multipliers. Must
+    /// not touch the phase reference: this runs at every bisection trial too.
+    fn test_functions(&self, x: &[f64], tau: &[f64], psi: &mut [f64]) {
+        psi.iter_mut().for_each(|v| *v = 0.0);
+        psi[TF_LPC] = tau[self.active_parameter_index()];
+        if let Ok((mult, trivial_error)) = self.multipliers_at(x) {
+            self.last_trivial_error.set(trivial_error);
+            let (pd, ns, bpc) = multiplier_test_functions(&mult);
+            psi[TF_PD] = pd;
+            psi[TF_NS] = ns;
+            psi[TF_BPC] = bpc;
+        }
     }
 
-    fn process_singularity(&self, i: usize, _x: &[f64], _tau: &[f64]) -> Result<BifurcationInfo, String> {
-        Err(format!("cycle branch: unknown test function {i}"))
+    fn test_function_kind(&self, i: usize) -> BifurcationKind {
+        match i {
+            TF_LPC => BifurcationKind::FoldCycle,
+            TF_PD => BifurcationKind::PeriodDoubling,
+            TF_NS => BifurcationKind::NeimarkSacker,
+            TF_BPC => BifurcationKind::BranchPointCycle,
+            _ => BifurcationKind::None,
+        }
+    }
+
+    fn process_singularity(&self, i: usize, x: &[f64], tau: &[f64]) -> Result<BifurcationInfo, String> {
+        let (mult, trivial_error) = self.multipliers_at(x).map_err(|e| format!("the Floquet multipliers could not be computed at the located point: {e}"))?;
+        // The trivial multiplier's error says how far the others can be
+        // trusted - but NOT for the fold, which uses no multiplier. Delphi
+        // gated the fold too and lost Morris-Lecar's fold of cycles: its
+        // location agreed to ten figures at 40, 80 and 160 intervals while the
+        // error ran 1.1e-3, 6.1e-4, 1.3e-4.
+        if i != TF_LPC && trivial_error > TRIVIAL_MULTIPLIER_TOL {
+            return Err(format!("the trivial multiplier is off by {trivial_error:.3e}, so the orbit is too poorly resolved for its multipliers to be classified"));
+        }
+        let amplitude = self.amplitude_of(x);
+        // A branch BEGINS at its Hopf point with zero amplitude, where it turns
+        // in the parameter and every multiplier is at 1: every test fires and
+        // none of it is a bifurcation of cycles. This has to be TOLD (by
+        // start_cycle_at_hopf), not inferred: a branch that starts large and
+        // shrinks (the Bautin normal form, continued down to its fold) would
+        // have exactly the fold suppressed by a rule like "near the starting
+        // amplitude".
+        let start = self.start_amplitude.get();
+        if start > 0.0 && amplitude < self.origin_factor.get() * start {
+            return Err(format!(
+                "the orbit here has amplitude {amplitude:.3e}, still within {:.1} times the {start:.3e} the branch started with: this is the Hopf point the cycles grow out of, where every one of these test functions fires, and not a bifurcation on the branch",
+                self.origin_factor.get()
+            ));
+        }
+        // A branch ending by shrinking onto an equilibrium fires them all too
+        // (the multipliers tend to exp(T lambda_i), which is 1 at a Hopf).
+        // Relative to the largest orbit seen: units differ between models.
+        let largest = self.largest_amplitude.get();
+        if largest > 0.0 && amplitude < self.min_amplitude_fraction.get() * largest {
+            return Err(format!(
+                "the orbit amplitude here is {amplitude:.3e}, a fraction {:.1e} of the largest on this branch ({largest:.3e}): the cycle is shrinking back onto an equilibrium, so this is the end of the branch rather than a bifurcation on it",
+                amplitude / largest
+            ));
+        }
+
+        let mut info = BifurcationInfo { point: self.decode(x), confidence: Confidence::Spectrum, ..Default::default() };
+        let period = self.period_of(x);
+        info.normal_form.set("trivialMultiplierError", trivial_error);
+        info.normal_form.set("period", period);
+        info.normal_form.set("amplitude", amplitude);
+        let t = trivial_index(&mult);
+        let others = || mult.iter().enumerate().filter(move |(k, _)| *k != t).map(|(_, z)| *z);
+        match i {
+            TF_LPC => {
+                info.kind = BifurcationKind::FoldCycle;
+                info.detail = format!("fold of cycles: the branch turns in the parameter, period {period:.6}");
+            }
+            TF_PD => {
+                let nearest = others().map(|z| (z + cx(1.0, 0.0)).modulus()).fold(f64::INFINITY, f64::min);
+                if nearest > MULTIPLIER_CONFIRM_TOL {
+                    return Err(format!("the period-doubling function changed sign but no multiplier is near -1 (nearest is {nearest:.3e} away)"));
+                }
+                info.kind = BifurcationKind::PeriodDoubling;
+                info.normal_form.set("multiplierDistance", nearest);
+                info.detail = format!("period doubling: a multiplier is at -1 to {nearest:.3e}; the doubled orbit has period {:.6}", 2.0 * period);
+            }
+            TF_NS => {
+                // A COMPLEX pair on the unit circle. The product also vanishes
+                // for a real pair mu, 1/mu: the cycle analogue of a neutral
+                // saddle, not a bifurcation.
+                let on_circle = others().filter(|z| (z.modulus() - 1.0).abs() < MULTIPLIER_CONFIRM_TOL && z.im.abs() > 1e-6).count();
+                if on_circle < 2 {
+                    return Err(format!("the Neimark-Sacker function vanished but only {on_circle} complex multipliers are on the unit circle; a real pair mu, 1/mu does this too and is not a bifurcation"));
+                }
+                info.kind = BifurcationKind::NeimarkSacker;
+                info.detail = "Neimark-Sacker: a complex pair of multipliers crosses the unit circle, so an invariant torus is born".to_owned();
+            }
+            TF_BPC => {
+                let nearest = others().map(|z| (z - cx(1.0, 0.0)).modulus()).fold(f64::INFINITY, f64::min);
+                if nearest > MULTIPLIER_CONFIRM_TOL {
+                    return Err(format!("the branch-point function changed sign but no second multiplier is near +1 (nearest is {nearest:.3e} away)"));
+                }
+                // At a FOLD of cycles a second multiplier is at +1 too; as for
+                // equilibria, the tangent tells them apart.
+                let turning = tau[self.active_parameter_index()];
+                if turning.abs() < 1e-4 {
+                    return Err(format!("a second multiplier is at +1, but the tangent's parameter component is {turning:.3e}, so the branch is turning here: this is a fold of cycles and is reported as one"));
+                }
+                info.kind = BifurcationKind::BranchPointCycle;
+                info.detail = format!("branch point of cycles: a second multiplier is at +1 to {nearest:.3e}, with the branch passing through rather than turning");
+            }
+            _ => return Err(format!("cycle branch: unknown test function {i}")),
+        }
+        Ok(info)
     }
 
     /// `u` is the orbit at t = 0, so a cycle point has an equilibrium point's
@@ -687,3 +820,124 @@ pub fn start_cycle_at_hopf<P: BifurcationProblem>(
     curve.start_amplitude.set(2.0 * amplitude.abs());
     Ok((curve, x0))
 }
+
+// ---- Floquet multipliers and the cycle test functions (section 7.5) ------------
+
+/// The Floquet multipliers of the orbit `x` (node values and T): the
+/// eigenvalues of the monodromy matrix M = Phi(1), where
+/// Phi' = T F_u(x(t)) Phi, Phi(0) = I. Returned with the trivial multiplier's
+/// distance from 1, the accuracy diagnostic section 7.5 asks for (one
+/// multiplier is always exactly 1: translation along the orbit).
+///
+/// **How.** The collocation rows of the orbit's own Jacobian ARE the
+/// discretised operator d/dt - T F_u, so no new assembly is needed: take
+/// them, replace the periodicity and phase rows by Phi(0) = e_j, and the
+/// solution is column j of Phi at every node; its value at the last node is
+/// column j of M. One factorisation serves all n columns.
+///
+/// **Accuracy.** This is the straightforward assembly, which section 7.5
+/// warns loses accuracy for strongly stable orbits (Fairgrieve and Gladwell
+/// is the remedy). Delphi measured it on the Hopf normal form, whose
+/// nontrivial multiplier is exp(-2 mu T): relative error 7e-13 at 0.48,
+/// 3e-11 at 1.5e-5, 1e-8 at 9.4e-9. Detection only needs multipliers near the
+/// unit circle, where it is accurate to ~1e-13.
+pub fn floquet_multipliers<P: BifurcationProblem>(orbit: &PeriodicOrbitSystem<P>, x: &[f64]) -> Result<(Vec<Complex>, f64), String> {
+    let n = orbit.state_dim();
+    let nodes = orbit.node_count();
+    let dim = n * nodes;
+    let ncoll = n * orbit.intervals() * orbit.collocation_points();
+    let mut j = Matrix::zeros(dim + 1, dim + 1);
+    orbit.jacobian(x, &mut j);
+    // The variational operator from the collocation rows; Phi(0) = I below.
+    let mut a = Matrix::zeros(dim, dim);
+    for col in 0..dim {
+        for row in 0..ncoll {
+            a[(row, col)] = j[(row, col)];
+        }
+    }
+    for i in 0..n {
+        a[(ncoll + i, i)] = 1.0;
+    }
+    let lu = Lu::new(&a).map_err(|e| format!("the variational system is singular; the multipliers cannot be obtained here ({})", e.detail))?;
+    let mut m = Matrix::zeros(n, n);
+    let mut rhs = vec![0.0; dim];
+    for cj in 0..n {
+        rhs.iter_mut().for_each(|v| *v = 0.0);
+        rhs[ncoll + cj] = 1.0;
+        let sol = lu.solve(&rhs).map_err(|e| format!("the variational solve failed for column {cj}: {}", e.detail))?;
+        for i in 0..n {
+            m[(i, cj)] = sol[(nodes - 1) * n + i];
+        }
+    }
+    let mult = eigenvalues(&m).map_err(|e| format!("the monodromy eigenvalues could not be computed: {}", e.detail))?;
+    let trivial_error = mult.iter().map(|z| (*z - cx(1.0, 0.0)).modulus()).fold(f64::INFINITY, f64::min);
+    Ok((mult, trivial_error))
+}
+
+/// The index of the multiplier nearest 1: the trivial one.
+fn trivial_index(mult: &[Complex]) -> usize {
+    (0..mult.len()).min_by(|&a, &b| (mult[a] - cx(1.0, 0.0)).modulus().total_cmp(&(mult[b] - cx(1.0, 0.0)).modulus())).unwrap_or(0)
+}
+
+/// `sign(Re p) |p|^(1/k)`: a product of k factors reduced to its signed
+/// geometric mean, which neither overflows nor underflows and keeps the zeros
+/// and sign changes, all a test function needs. A product of conjugate pairs
+/// is real; any imaginary part is round-off.
+fn signed_geometric_mean(p: Complex, k: usize) -> f64 {
+    let magnitude = p.modulus();
+    if k == 0 || magnitude == 0.0 {
+        return 0.0;
+    }
+    let g = magnitude.powf(1.0 / k as f64);
+    if p.re < 0.0 { -g } else { g }
+}
+
+/// The three multiplier test functions (PD, NS, BPC):
+///
+/// ```text
+/// PD   prod (mu + 1)            a multiplier through -1
+/// NS   prod_{i<j} (mu_i mu_j - 1)  a pair through the unit circle
+/// BPC  prod (mu - 1)            a SECOND multiplier through +1
+/// ```
+///
+/// over the multipliers with the trivial one removed ONCE first: left in,
+/// BPC is identically zero and fires everywhere; removed twice, a genuine BPC
+/// (two multipliers at 1) is hidden. LPC is not here: it is the tangent's
+/// parameter component, which only the engine knows. Zeros where there are
+/// too few multipliers for a test (NS needs two besides the trivial one).
+pub fn multiplier_test_functions(mult: &[Complex]) -> (f64, f64, f64) {
+    if mult.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    let t = trivial_index(mult);
+    let rest: Vec<Complex> = mult.iter().enumerate().filter(|(k, _)| *k != t).map(|(_, z)| *z).collect();
+    if rest.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    let one = cx(1.0, 0.0);
+    let pd = signed_geometric_mean(rest.iter().fold(one, |p, z| p * (*z + one)), rest.len());
+    let bpc = signed_geometric_mean(rest.iter().fold(one, |p, z| p * (*z - one)), rest.len());
+    let mut ns = 0.0;
+    if rest.len() >= 2 {
+        let (mut p, mut k) = (one, 0);
+        for i in 0..rest.len() {
+            for j in i + 1..rest.len() {
+                p *= rest[i] * rest[j] - one;
+                k += 1;
+            }
+        }
+        ns = signed_geometric_mean(p, k);
+    }
+    (pd, ns, bpc)
+}
+
+/// Test-function slots on a cycle branch.
+const TF_LPC: usize = 0;
+const TF_PD: usize = 1;
+const TF_NS: usize = 2;
+const TF_BPC: usize = 3;
+
+/// The trivial multiplier's error above which the others are not trusted.
+const TRIVIAL_MULTIPLIER_TOL: f64 = 1e-4;
+/// How near -1 / +1 / the unit circle a multiplier must be to confirm.
+const MULTIPLIER_CONFIRM_TOL: f64 = 1e-3;

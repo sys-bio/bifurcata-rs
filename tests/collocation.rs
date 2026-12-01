@@ -16,11 +16,12 @@
 //! must integrate exactly to its order, because an error there gives a solve
 //! that converges neatly to slightly the wrong answer.
 
-use bifurcata::collocation::{GaussRule, LagrangeBasis, PeriodicOrbitCurve, PeriodicOrbitSystem, start_cycle_at_hopf};
+use bifurcata::collocation::{GaussRule, LagrangeBasis, PeriodicOrbitCurve, PeriodicOrbitSystem, floquet_multipliers, multiplier_test_functions, start_cycle_at_hopf};
+use bifurcata::complex::cx;
 use bifurcata::continuation::{ContinuationEngine, ContinuationOptions, DefiningSystem};
 use bifurcata::matrix::Matrix;
 use bifurcata::test_problems::Brusselator;
-use bifurcata::types::CurvePoint;
+use bifurcata::types::{BifurcationKind, CurvePoint};
 use bifurcata::newton::{NewtonOptions, NewtonSolver, NonlinearSystem};
 use bifurcata::problem::BifurcationProblem;
 
@@ -312,6 +313,12 @@ fn a_cycle_branch_from_a_located_hopf_point() {
     let largest = branch.points.iter().map(amp).fold(0.0, f64::max);
     assert!(largest > 0.3, "the cycle grows to a real amplitude ({largest:.4}), so the branch is not the equilibrium in disguise");
     assert!(curve.largest_amplitude_seen() > 0.3, "and the curve kept track of the largest it saw");
+    // The branch starts AT a Hopf point, where every test function fires
+    // (the multipliers are all at 1 and the branch turns): none of that may
+    // be reported as a bifurcation of cycles, and there is none on this
+    // supercritical branch.
+    let kinds: Vec<_> = branch.bifurcations.iter().map(|b| (b.kind, b.point.lambda[1])).collect();
+    assert!(kinds.is_empty(), "nothing is reported on the Brusselator cycle branch, its Hopf origin included: {kinds:?}");
 }
 
 #[test]
@@ -342,4 +349,163 @@ fn cycle_points_in_the_output_schema() {
     let (a, b) = (&branch.points[2], &loaded.branches[0].points[2]);
     assert_eq!(a.period, b.period, "the period round-trips");
     assert_eq!((&a.u_min, &a.u_max), (&b.u_min, &b.u_max), "and the range");
+}
+
+// ---- Collocation: Floquet multipliers ----
+
+#[test]
+fn floquet_multipliers_of_the_normal_form() {
+    // In polar form the normal form is r' = r (mu - r^2), so the radial
+    // variational equation at r = sqrt(mu) is d(dr)/dt = -2 mu dr, and over a
+    // period T = 2 pi / omega the nontrivial multiplier is exactly
+    // exp(-2 mu T), the other exactly 1. Sweeping mu walks it from 0.5 down to
+    // 1e-8, which is where the straightforward monodromy assembly starts to
+    // lose digits; the tolerance is loose for that reason.
+    let exact_t = 2.0 * std::f64::consts::PI / OMEGA;
+    for mu in [0.10, 0.64, 1.50, 2.50] {
+        let mut sys = PeriodicOrbitSystem::new(HopfCircle, &[mu, OMEGA], 30, 4).unwrap();
+        let mut x = sys.guess_from_circle(&[0.0, 0.0], &[1.0, 0.0], &[0.0, -1.0], mu.sqrt(), exact_t);
+        solve(&sys, &mut x).unwrap_or_else(|e| panic!("mu = {mu}: the orbit did not converge ({e})"));
+        let (mult, trivial_error) = floquet_multipliers(&sys, &x).unwrap_or_else(|e| panic!("mu = {mu}: multipliers failed - {e}"));
+        assert_eq!(mult.len(), 2, "mu = {mu}: two multipliers");
+        assert!(trivial_error < 1e-8, "mu = {mu}: the trivial multiplier is 1 to {trivial_error:.3e}");
+        let other = mult.iter().find(|z| (z.re - 1.0).abs() > 0.5).expect("a nontrivial multiplier");
+        assert!(other.im.abs() < 1e-10, "mu = {mu}: the nontrivial multiplier is real (|Im| = {:.3e})", other.im.abs());
+        let expected = (-2.0 * mu * exact_t).exp();
+        let rel = (other.re - expected).abs() / expected;
+        assert!(rel < 0.05, "mu = {mu}: the nontrivial multiplier is exp(-2 mu T) = {expected:.6e}, got {:.6e} (relative error {rel:.2e})", other.re);
+    }
+}
+
+// ---- Collocation: cycle test functions ----
+
+#[test]
+fn cycle_test_functions() {
+    // The algebra on multiplier sets whose answers are obvious, which
+    // separates a mistake in the test functions from one in the orbit.
+    let (pd, _, bpc) = multiplier_test_functions(&[cx(1.0, 0.0), cx(0.3, 0.0)]);
+    assert!(pd.abs() > 1e-6 && bpc.abs() > 1e-6, "an ordinary stable cycle trips nothing (PD = {pd:.4}, BPC = {bpc:.4})");
+    let (pd, _, bpc) = multiplier_test_functions(&[cx(1.0, 0.0), cx(-1.0, 0.0)]);
+    close(pd, 0.0, 1e-12, "a multiplier at -1 makes the period-doubling function zero");
+    assert!(bpc.abs() > 1e-6, "and does not trip the branch-point function ({bpc:.4})");
+    // The trivial multiplier removed ONCE, or a second +1 is invisible.
+    let (pd, _, bpc) = multiplier_test_functions(&[cx(1.0, 0.0), cx(1.0, 0.0)]);
+    close(bpc, 0.0, 1e-12, "a SECOND multiplier at +1 makes the branch-point function zero, which needs the trivial one removed exactly once");
+    assert!(pd.abs() > 1e-6, "and does not trip the period-doubling function ({pd:.4})");
+    let (c, s) = (0.7f64.cos(), 0.7f64.sin());
+    let (pd, ns, bpc) = multiplier_test_functions(&[cx(1.0, 0.0), cx(c, s), cx(c, -s)]);
+    close(ns, 0.0, 1e-12, "a complex pair on the unit circle makes the Neimark-Sacker function zero");
+    assert!(pd.abs() > 1e-6 && bpc.abs() > 1e-6, "and trips neither of the others (PD = {pd:.4}, BPC = {bpc:.4})");
+    // A REAL pair mu, 1/mu vanishes too: the test function cannot tell a
+    // Neimark-Sacker from a cycle neutral saddle, so the classifier must.
+    let (_, ns, _) = multiplier_test_functions(&[cx(1.0, 0.0), cx(2.5, 0.0), cx(0.4, 0.0)]);
+    close(ns, 0.0, 1e-12, "a REAL pair mu, 1/mu makes it vanish too");
+    // Not in the Delphi suite: the signs carry the crossings. A multiplier
+    // moving from -0.9 to -1.1 flips PD; from 0.9 to 1.1 flips BPC; a pair
+    // from modulus 0.9 to 1.1 flips NS.
+    let flip = |f: &dyn Fn(f64) -> f64| f(0.9).signum() != f(1.1).signum();
+    assert!(flip(&|r| multiplier_test_functions(&[cx(1.0, 0.0), cx(-r, 0.0)]).0), "PD changes sign as a multiplier passes -1");
+    assert!(flip(&|r| multiplier_test_functions(&[cx(1.0, 0.0), cx(r, 0.0)]).2), "BPC changes sign as a second multiplier passes +1");
+    assert!(flip(&|r| multiplier_test_functions(&[cx(1.0, 0.0), cx(r * c, r * s), cx(r * c, -r * s)]).1), "NS changes sign as a pair crosses the unit circle");
+}
+
+// ---- Collocation: a fold of cycles ----
+
+/// The Bautin normal form: r' = r (m1 + m2 r^2 - r^4), theta' = w, with
+/// m2 = 1, w = 1.3. Parameter [m1]. Cycles have r^4 - m2 r^2 - m1 = 0, so two
+/// exist where m2^2 + 4 m1 > 0 and they merge at m1 = -m2^2/4 = -0.25 with
+/// r = sqrt(m2/2): a FOLD OF CYCLES in closed form, parameter and amplitude.
+struct BautinCycles;
+
+const BC_W: f64 = 1.3;
+const BC_M2: f64 = 1.0;
+
+impl BifurcationProblem for BautinCycles {
+    fn state_dim(&self) -> usize {
+        2
+    }
+    fn parameter_count(&self) -> usize {
+        1
+    }
+    fn residual(&self, u: &[f64], l: &[f64], r: &mut [f64]) {
+        let rr = u[0] * u[0] + u[1] * u[1];
+        let g = l[0] + BC_M2 * rr - rr * rr;
+        r[0] = g * u[0] - BC_W * u[1];
+        r[1] = BC_W * u[0] + g * u[1];
+    }
+    fn jacobian(&self, u: &[f64], l: &[f64], j: &mut Matrix) {
+        let rr = u[0] * u[0] + u[1] * u[1];
+        let g = l[0] + BC_M2 * rr - rr * rr;
+        let dg = BC_M2 - 2.0 * rr; // dg/d(r^2)
+        *j = Matrix::from_row_major(
+            2,
+            2,
+            &[g + dg * 2.0 * u[0] * u[0], dg * 2.0 * u[1] * u[0] - BC_W, BC_W + dg * 2.0 * u[0] * u[1], g + dg * 2.0 * u[1] * u[1]],
+        );
+    }
+}
+
+#[test]
+fn a_fold_of_cycles() {
+    let (exact_m1, exact_r) = (-BC_M2 * BC_M2 / 4.0, (BC_M2 / 2.0).sqrt());
+    let opts = ContinuationOptions { parameter_min: exact_m1 - 0.05, parameter_max: 1.0, max_points: 300, ..ContinuationOptions::default() };
+    let curve = PeriodicOrbitCurve::new(BautinCycles, &[0.5], 0, 25, 4).unwrap();
+    // Start on the OUTER cycle at m1 = 0.5, where r^2 = (1 + sqrt 3)/2.
+    let r2 = (BC_M2 + (BC_M2 * BC_M2 + 4.0 * 0.5).sqrt()) / 2.0;
+    let x0 = curve.predict_from_hopf(&[0.0, 0.0], &[1.0, 0.0], &[0.0, -1.0], BC_W, r2.sqrt(), 0.5);
+    let mut engine = ContinuationEngine::new(&curve, opts);
+    engine.initialise(&x0, -1).expect("the outer cycle branch started at m1 = 0.5");
+    engine.run();
+    let branch = engine.into_branch();
+    assert!(branch.points.len() > 20, "continued towards the fold ({} points)", branch.points.len());
+    let worst = branch.points.iter().map(|p| {
+        let r2 = p.u[0] * p.u[0] + p.u[1] * p.u[1];
+        (r2 * r2 - BC_M2 * r2 - p.lambda[0]).abs()
+    }).fold(0.0, f64::max);
+    assert!(worst < 1e-8, "every cycle on the branch satisfies r^4 - m2 r^2 - m1 = 0 (worst {worst:.3e})");
+    let kinds: Vec<_> = branch.bifurcations.iter().map(|b| (b.kind, b.point.lambda[0])).collect();
+    let folds: Vec<_> = branch.bifurcations.iter().filter(|b| b.kind == BifurcationKind::FoldCycle).collect();
+    // The branch can cross the fold more than once; what must NOT appear is
+    // anything else: a branch point of cycles (a multiplier is at +1 at a fold
+    // too) or anything where the cycle shrinks onto the equilibrium.
+    assert_eq!(folds.len(), branch.bifurcations.len(), "every reported bifurcation is a fold of cycles: {kinds:?}");
+    assert!(!folds.is_empty(), "a fold of cycles was detected");
+    let dm = folds.iter().map(|b| (b.point.lambda[0] - exact_m1).abs()).fold(f64::INFINITY, f64::min);
+    let dr = folds.iter().map(|b| ((b.point.u[0].powi(2) + b.point.u[1].powi(2)).sqrt() - exact_r).abs()).fold(f64::INFINITY, f64::min);
+    assert!(dm < 1e-6, "at m1 = -m2^2/4 = {exact_m1} (|diff| = {dm:.3e})");
+    assert!(dr < 1e-5, "with amplitude r = sqrt(m2/2) = {exact_r:.8} (|diff| = {dr:.3e})");
+}
+
+#[test]
+fn a_branch_through_zero_amplitude_reports_nothing_there() {
+    // Not in the Delphi suite (found by mutation: on the branches above, the
+    // two guards below are never needed). The Hopf normal form's cycle family
+    // runs straight through mu = 0, where the amplitude is zero, the branch
+    // turns in mu and every multiplier is at 1, so every test function fires.
+    // None of it is a bifurcation of cycles.
+    let hopf = CurvePoint { u: vec![0.0, 0.0], lambda: vec![0.0, OMEGA], ..Default::default() };
+    let opts = ContinuationOptions { parameter_min: -0.5, parameter_max: 0.5, max_points: 200, ..ContinuationOptions::default() };
+    // 1. Started AT the Hopf point (tiny amplitude), both ways: only the
+    //    origin guard knows that this is where the branch begins.
+    for direction in [1, -1] {
+        let (curve, x0) = start_cycle_at_hopf(HopfCircle, &hopf, 0, 0.01, 20, 4).unwrap();
+        let mut engine = ContinuationEngine::new(&curve, opts.clone());
+        engine.initialise(&x0, direction).unwrap();
+        engine.run();
+        let branch = engine.into_branch();
+        let kinds: Vec<_> = branch.bifurcations.iter().map(|b| (b.kind, b.point.lambda[0])).collect();
+        assert!(kinds.is_empty(), "started at the Hopf point (direction {direction}): nothing reported at its origin: {kinds:?}");
+    }
+    // 2. Started LARGE at mu = 0.4 and run down to zero amplitude: no origin
+    //    is known, so only the shrinking-orbit guard can see the branch end.
+    let curve = PeriodicOrbitCurve::new(HopfCircle, &[0.4, OMEGA], 0, 20, 4).unwrap();
+    let x0 = curve.predict_from_hopf(&[0.0, 0.0], &[1.0, 0.0], &[0.0, -1.0], OMEGA, 0.4f64.sqrt(), 0.4);
+    let mut engine = ContinuationEngine::new(&curve, opts);
+    engine.initialise(&x0, -1).unwrap();
+    engine.run();
+    let branch = engine.into_branch();
+    let smallest = branch.points.iter().map(|p| (p.u[0] * p.u[0] + p.u[1] * p.u[1]).sqrt()).fold(f64::INFINITY, f64::min);
+    assert!(smallest < 0.01, "the branch did shrink onto the equilibrium (smallest radius {smallest:.3e})");
+    let kinds: Vec<_> = branch.bifurcations.iter().map(|b| (b.kind, b.point.lambda[0])).collect();
+    assert!(kinds.is_empty(), "shrinking onto the equilibrium is the end of the branch, not a bifurcation on it: {kinds:?}");
 }

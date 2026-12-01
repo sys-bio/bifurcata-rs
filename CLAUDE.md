@@ -207,7 +207,11 @@ no callback-only access) so they cross that boundary easily.
   located BT keeps a tiny pair, so the pair-at-zero guard declines it), and
   HH's two-pairs count (the second-pair test only jumps in cases no model
   here produces). Defensive, kept from Delphi; a model that reaches one is
-  worth adding.
+  worth adding. On a cycle branch (M6 step 3): the Hopf-origin guard (an
+  orbit within 3x the predictor's amplitude is the Hopf itself). Where a
+  branch from a Hopf point turns at zero amplitude, the shrinking-orbit
+  guard declines it first; the origin guard is for a turn located at an
+  amplitude near the starting one, which no test here produces.
 - **`--trace` is not implemented.** The baseline tests take their options
   from the baseline's own `run.options`, not from the model's block.
 
