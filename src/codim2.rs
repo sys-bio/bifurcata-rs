@@ -46,11 +46,11 @@
 
 use std::cell::{Cell, RefCell};
 
-use crate::bialternate::{hopf_test_function, is_hopf_spectrum, is_neutral_saddle_spectrum};
+use crate::bialternate::{bialternate, bialternate_dim, hopf_test_function, is_hopf_spectrum, is_neutral_saddle_spectrum};
 use crate::bordered::{BorderedSolver, DirectBordered};
 use crate::continuation::{ContinuationOptions, DefiningSystem};
 use crate::derivatives::FdDirectional;
-use crate::linalg::{eigenvalues, unstable_dimension};
+use crate::linalg::{eigenvalues, null_vector, unstable_dimension};
 use crate::matrix::{Matrix, dot, norm2};
 use crate::problem::BifurcationProblem;
 use crate::types::{BifurcationInfo, BifurcationKind, Confidence, CurvePoint, SolveCode, SolveStatus};
@@ -69,6 +69,20 @@ fn normalised(v: &[f64]) -> Option<Vec<f64>> {
         return None;
     }
     Some(v.iter().map(|x| x / norm).collect())
+}
+
+/// The primal and transposed bordered solves with right-hand side (0, 1):
+/// `[M w; v' 0] (phi, g) = (0, 1)` and `[M' v; w' 0] (psi, g') = (0, 1)`.
+/// Returns (phi, psi, g, g'); g = g' in exact arithmetic.
+fn bordered_pair(solver: &mut DirectBordered, m: &Matrix, v: &[f64], w: &[f64]) -> Result<(Vec<f64>, Vec<f64>, f64, f64), SolveStatus> {
+    let zero = vec![0.0; m.rows()];
+    let primal = solver.solve(m, w, v, 0.0, &zero, 1.0).map_err(|e| {
+        SolveStatus::fail(e.code, format!("the bordered system is singular with these borders: {}. Re-border on the current null vectors.", e.detail))
+    })?;
+    let dual = solver
+        .solve(&m.transpose(), v, w, 0.0, &zero, 1.0)
+        .map_err(|e| SolveStatus::fail(e.code, format!("the transposed bordered system is singular with these borders: {}", e.detail)))?;
+    Ok((primal.x, dual.x, primal.y, dual.y))
 }
 
 /// The bordered functional g of section 6.6, with its gradients.
@@ -155,20 +169,11 @@ impl<P: BifurcationProblem> BorderedFunctional<P> {
         self.have_last = false;
         let mut a = Matrix::zeros(self.n, self.n);
         self.problem.jacobian(u, lambda, &mut a);
-        let zero = vec![0.0; self.n];
-
-        let primal = self.solver.solve(&a, &self.w, &self.v, 0.0, &zero, 1.0).map_err(|e| {
-            SolveStatus::fail(e.code, format!("the bordered system is singular with these borders: {}. Re-border on the current null vectors.", e.detail))
-        })?;
-        let dual = self
-            .solver
-            .solve(&a.transpose(), &self.v, &self.w, 0.0, &zero, 1.0)
-            .map_err(|e| SolveStatus::fail(e.code, format!("the transposed bordered system is singular with these borders: {}", e.detail)))?;
-
-        self.phi = primal.x;
-        self.psi = dual.x;
-        self.g = primal.y;
-        self.dual_g = dual.y;
+        let (phi, psi, g, dual_g) = bordered_pair(&mut self.solver, &a, &self.v, &self.w)?;
+        self.phi = phi;
+        self.psi = psi;
+        self.g = g;
+        self.dual_g = dual_g;
         self.have_last = true;
         Ok(self.g)
     }
@@ -285,6 +290,95 @@ impl<P: BifurcationProblem> BorderedFunctional<P> {
     }
 }
 
+/// What a two-parameter curve system needs besides its functional: the full
+/// parameter vector, which two slots are continued, and the state dimension.
+/// x = (u, lambda_p, lambda_q).
+struct CurveFrame {
+    /// The full parameter vector; slots p and q are overwritten from x.
+    lambda: Vec<f64>,
+    p: usize,
+    q: usize,
+    n: usize,
+    eigenvalue_zero_tol: f64,
+}
+
+impl CurveFrame {
+    fn new<P: BifurcationProblem>(what: &str, problem: &P, lambda0: &[f64], p: usize, q: usize, options: &ContinuationOptions) -> Result<Self, SolveStatus> {
+        if p == q {
+            return Err(SolveStatus::fail(
+                SolveCode::InvalidInput,
+                format!("{what}: the two parameters must differ (both are {p}); a codimension-2 curve needs two independent parameters to unfold in"),
+            ));
+        }
+        if lambda0.len() != problem.parameter_count() {
+            return Err(SolveStatus::fail(
+                SolveCode::InvalidInput,
+                format!("{what}: lambda has {} entries, the problem has {} parameters", lambda0.len(), problem.parameter_count()),
+            ));
+        }
+        if p >= lambda0.len() || q >= lambda0.len() {
+            return Err(SolveStatus::fail(
+                SolveCode::InvalidInput,
+                format!("{what}: parameter index out of range ({p}, {q}; {} parameters)", lambda0.len()),
+            ));
+        }
+        Ok(Self { lambda: lambda0.to_vec(), p, q, n: problem.state_dim(), eigenvalue_zero_tol: options.eigenvalue_zero_tol })
+    }
+
+    fn pack(&self, u: &[f64], value_p: f64, value_q: f64) -> Vec<f64> {
+        let mut x = u.to_vec();
+        x.push(value_p);
+        x.push(value_q);
+        x
+    }
+
+    fn lambda_at(&self, x: &[f64]) -> Vec<f64> {
+        let mut l = self.lambda.clone();
+        l[self.p] = x[self.n];
+        l[self.q] = x[self.n + 1];
+        l
+    }
+
+    fn state_jacobian<P: BifurcationProblem>(&self, problem: &P, x: &[f64]) -> Matrix {
+        let mut a = Matrix::zeros(self.n, self.n);
+        problem.jacobian(&x[..self.n], &self.lambda_at(x), &mut a);
+        a
+    }
+
+    /// Rows 0..n of the defining system's Jacobian: [F_u | dF/dp | dF/dq].
+    fn equilibrium_rows<P: BifurcationProblem>(&self, problem: &P, x: &[f64], dg: &mut Matrix) {
+        let n = self.n;
+        let (u, lambda) = (&x[..n], self.lambda_at(x));
+        dg.resize_zeroed(n + 1, n + 2);
+        let a = self.state_jacobian(problem, x);
+        for j in 0..n {
+            for i in 0..n {
+                dg[(i, j)] = a[(i, j)];
+            }
+        }
+        let mut col = vec![0.0; n];
+        for (k, param) in [(n, self.p), (n + 1, self.q)] {
+            problem.parameter_derivative(u, &lambda, param, &mut col);
+            for i in 0..n {
+                dg[(i, k)] = col[i];
+            }
+        }
+    }
+
+    fn decode<P: BifurcationProblem>(&self, problem: &P, x: &[f64]) -> CurvePoint {
+        let mut p = CurvePoint { u: x[..self.n].to_vec(), lambda: self.lambda_at(x), ..Default::default() };
+        if let Ok(values) = eigenvalues(&self.state_jacobian(problem, x)) {
+            // With a tolerance: the critical eigenvalues sit ON the axis by
+            // construction (a zero for a fold, a pair for a Hopf), and counting
+            // them against zero makes round-off flicker into the unstable
+            // dimension. The count is of the directions unstable BESIDES them.
+            p.unstable_dim = unstable_dimension(&values, self.eigenvalue_zero_tol.sqrt());
+            p.eigenvalues = values;
+        }
+        p
+    }
+}
+
 // ---- The fold curve (section 6.6) ------------------------------------------------
 
 /// A curve of folds in two parameters, by the minimally augmented system
@@ -307,12 +401,7 @@ impl<P: BifurcationProblem> BorderedFunctional<P> {
 /// because evaluating g updates phi and psi even from `&self` methods.
 pub struct FoldCurveSystem<P: BifurcationProblem> {
     functional: RefCell<BorderedFunctional<P>>,
-    /// The full parameter vector; slots p and q are overwritten from x.
-    lambda: Vec<f64>,
-    p: usize,
-    q: usize,
-    n: usize,
-    eigenvalue_zero_tol: f64,
+    frame: CurveFrame,
     auto_reborder: Cell<bool>,
 }
 
@@ -320,62 +409,30 @@ impl<P: BifurcationProblem> FoldCurveSystem<P> {
     /// Continue folds of `problem` in parameters `p` (primary) and `q`, the
     /// others held at `lambda0`.
     pub fn new(problem: P, lambda0: &[f64], p: usize, q: usize, options: &ContinuationOptions) -> Result<Self, SolveStatus> {
-        if p == q {
-            return Err(SolveStatus::fail(
-                SolveCode::InvalidInput,
-                format!("fold curve: the two parameters must differ (both are {p}); a fold curve needs two independent parameters to unfold in"),
-            ));
-        }
-        if lambda0.len() != problem.parameter_count() {
-            return Err(SolveStatus::fail(
-                SolveCode::InvalidInput,
-                format!("fold curve: lambda has {} entries, the problem has {} parameters", lambda0.len(), problem.parameter_count()),
-            ));
-        }
-        if p >= lambda0.len() || q >= lambda0.len() {
-            return Err(SolveStatus::fail(
-                SolveCode::InvalidInput,
-                format!("fold curve: parameter index out of range ({p}, {q}; {} parameters)", lambda0.len()),
-            ));
-        }
-        let n = problem.state_dim();
-        Ok(Self {
-            functional: RefCell::new(BorderedFunctional::new(problem)?),
-            lambda: lambda0.to_vec(),
-            p,
-            q,
-            n,
-            eigenvalue_zero_tol: options.eigenvalue_zero_tol,
-            auto_reborder: Cell::new(true),
-        })
+        let frame = CurveFrame::new("fold curve", &problem, lambda0, p, q, options)?;
+        Ok(Self { functional: RefCell::new(BorderedFunctional::new(problem)?), frame, auto_reborder: Cell::new(true) })
     }
 
     pub fn state_dim(&self) -> usize {
-        self.n
+        self.frame.n
     }
 
     pub fn parameter_p(&self) -> usize {
-        self.p
+        self.frame.p
     }
 
     pub fn parameter_q(&self) -> usize {
-        self.q
+        self.frame.q
     }
 
     /// x from a state and the values of parameters p and q.
     pub fn pack(&self, u: &[f64], value_p: f64, value_q: f64) -> Vec<f64> {
-        let mut x = u.to_vec();
-        x.push(value_p);
-        x.push(value_q);
-        x
+        self.frame.pack(u, value_p, value_q)
     }
 
     /// The full parameter vector at x.
     pub fn lambda_at(&self, x: &[f64]) -> Vec<f64> {
-        let mut l = self.lambda.clone();
-        l[self.p] = x[self.n];
-        l[self.q] = x[self.n + 1];
-        l
+        self.frame.lambda_at(x)
     }
 
     /// Set the borders from the vectors of a bordered solve at x. Call before
@@ -383,7 +440,7 @@ impl<P: BifurcationProblem> FoldCurveSystem<P> {
     /// direction is nearly orthogonal to the first coordinate.
     pub fn seed_borders(&self, x: &[f64]) -> Result<(), SolveStatus> {
         let mut bf = self.functional.borrow_mut();
-        bf.evaluate(&x[..self.n], &self.lambda_at(x))?;
+        bf.evaluate(&x[..self.frame.n], &self.lambda_at(x))?;
         bf.reborder_from_last()
     }
 
@@ -404,9 +461,7 @@ impl<P: BifurcationProblem> FoldCurveSystem<P> {
     }
 
     fn state_jacobian(&self, x: &[f64]) -> Matrix {
-        let mut a = Matrix::zeros(self.n, self.n);
-        self.functional.borrow().problem().jacobian(&x[..self.n], &self.lambda_at(x), &mut a);
-        a
+        self.frame.state_jacobian(self.functional.borrow().problem(), x)
     }
 
     /// phi and psi from a bordered solve at x, as unit vectors, with their
@@ -416,7 +471,7 @@ impl<P: BifurcationProblem> FoldCurveSystem<P> {
     /// on them serve as test functions at all.
     fn null_vectors_at(&self, x: &[f64]) -> Option<NullVectors> {
         let mut bf = self.functional.borrow_mut();
-        bf.evaluate(&x[..self.n], &self.lambda_at(x)).ok()?;
+        bf.evaluate(&x[..self.frame.n], &self.lambda_at(x)).ok()?;
         let q = normalised(bf.phi())?;
         let p = normalised(bf.psi())?;
         let inner = dot(&p, &q);
@@ -451,50 +506,35 @@ impl NullVectors {
         let bf = sys.functional.borrow();
         let mut fd = FdDirectional::new(bf.problem());
         fd.relative_step = bf.derivative_step;
-        let bqq = fd.d2(&x[..sys.n], &sys.lambda_at(x), &self.q);
+        let bqq = fd.d2(&x[..sys.frame.n], &sys.lambda_at(x), &self.q);
         Some(0.5 * dot(&self.p, &bqq) / self.inner)
     }
 }
 
 impl<P: BifurcationProblem> DefiningSystem for FoldCurveSystem<P> {
     fn system_dim(&self) -> usize {
-        self.n + 2
+        self.frame.n + 2
     }
 
     fn active_parameter_index(&self) -> usize {
-        self.n
+        self.frame.n
     }
 
     fn residual(&self, x: &[f64], g: &mut [f64]) {
-        let (u, lambda) = (&x[..self.n], self.lambda_at(x));
+        let (u, lambda) = (&x[..self.frame.n], self.lambda_at(x));
         let mut bf = self.functional.borrow_mut();
-        bf.problem().residual(u, &lambda, &mut g[..self.n]);
+        bf.problem().residual(u, &lambda, &mut g[..self.frame.n]);
         // A failed bordered solve is not a zero residual: something large and
         // finite makes the corrector reject the step and the engine cut it.
-        g[self.n] = bf.evaluate(u, &lambda).unwrap_or(1e30);
+        g[self.frame.n] = bf.evaluate(u, &lambda).unwrap_or(1e30);
     }
 
     fn jacobian(&self, x: &[f64], dg: &mut Matrix) {
-        let n = self.n;
+        let n = self.frame.n;
         let (u, lambda) = (&x[..n], self.lambda_at(x));
         let mut bf = self.functional.borrow_mut();
-        dg.resize_zeroed(n + 1, n + 2);
-
         // Rows 0..n: the equilibrium condition [F_u | dF/dp | dF/dq].
-        let mut a = Matrix::zeros(n, n);
-        bf.problem().jacobian(u, &lambda, &mut a);
-        for j in 0..n {
-            for i in 0..n {
-                dg[(i, j)] = a[(i, j)];
-            }
-        }
-        let mut col = vec![0.0; n];
-        for (k, param) in [(n, self.p), (n + 1, self.q)] {
-            bf.problem().parameter_derivative(u, &lambda, param, &mut col);
-            for i in 0..n {
-                dg[(i, k)] = col[i];
-            }
-        }
+        self.frame.equilibrium_rows(bf.problem(), x, dg);
 
         // Row n: the fold condition [g_u | g_p | g_q]; zero if it fails.
         if let Ok(gu) = bf.gradient_u(u, &lambda) {
@@ -502,8 +542,8 @@ impl<P: BifurcationProblem> DefiningSystem for FoldCurveSystem<P> {
                 dg[(n, j)] = gu[j];
             }
             if let Ok(gl) = bf.gradient_lambda(u, &lambda) {
-                dg[(n, n)] = gl[self.p];
-                dg[(n, n + 1)] = gl[self.q];
+                dg[(n, n)] = gl[self.frame.p];
+                dg[(n, n + 1)] = gl[self.frame.q];
             }
         }
     }
@@ -545,7 +585,7 @@ impl<P: BifurcationProblem> DefiningSystem for FoldCurveSystem<P> {
         moduli.sort_by(f64::total_cmp);
         let smallest = moduli.first().copied().unwrap_or(f64::INFINITY);
         let second = moduli.get(1).copied().unwrap_or(f64::INFINITY);
-        let tol = self.eigenvalue_zero_tol.sqrt();
+        let tol = self.frame.eigenvalue_zero_tol.sqrt();
         if smallest > tol {
             return Err(format!("this is meant to be a fold curve, but the smallest eigenvalue modulus here is {smallest:.3e}, so F_u is not singular"));
         }
@@ -591,11 +631,11 @@ impl<P: BifurcationProblem> DefiningSystem for FoldCurveSystem<P> {
                         "the bialternate determinant vanished because the zero eigenvalue is double (moduli {smallest:.3e} and {second:.3e}), which is a Bogdanov-Takens point and is reported by its own test function"
                     ));
                 }
-                if let Some(omega) = is_hopf_spectrum(&values, self.eigenvalue_zero_tol) {
+                if let Some(omega) = is_hopf_spectrum(&values, self.frame.eigenvalue_zero_tol) {
                     info.kind = BifurcationKind::ZeroHopf;
                     info.normal_form.set("omega", omega);
                     info.detail = format!("zero-Hopf: a zero eigenvalue coexists with an imaginary pair, omega = {omega:.6}");
-                } else if is_neutral_saddle_spectrum(&values, self.eigenvalue_zero_tol) {
+                } else if is_neutral_saddle_spectrum(&values, self.frame.eigenvalue_zero_tol) {
                     info.kind = BifurcationKind::NeutralSaddle;
                     info.detail = "neutral saddle on the fold curve: two real eigenvalues sum to zero, which is not a bifurcation".to_owned();
                 } else {
@@ -608,24 +648,382 @@ impl<P: BifurcationProblem> DefiningSystem for FoldCurveSystem<P> {
     }
 
     fn decode(&self, x: &[f64]) -> CurvePoint {
-        let mut p = CurvePoint { u: x[..self.n].to_vec(), lambda: self.lambda_at(x), ..Default::default() };
-        let mut a = Matrix::zeros(self.n, self.n);
-        self.functional.borrow().problem().jacobian(&p.u, &p.lambda, &mut a);
-        if let Ok(values) = eigenvalues(&a) {
-            // With a tolerance: the critical eigenvalue sits ON the axis by
-            // construction, and counting it against zero makes round-off
-            // flicker into the unstable dimension. The count is of the
-            // directions unstable BESIDES the critical one.
-            p.unstable_dim = unstable_dimension(&values, self.eigenvalue_zero_tol.sqrt());
-            p.eigenvalues = values;
-        }
-        p
+        self.frame.decode(self.functional.borrow().problem(), x)
     }
 
     fn point_accepted(&self, x: &[f64]) {
         if self.auto_reborder.get() {
             let mut bf = self.functional.borrow_mut();
-            if bf.evaluate(&x[..self.n], &self.lambda_at(x)).is_ok() {
+            if bf.evaluate(&x[..self.frame.n], &self.lambda_at(x)).is_ok() {
+                let _ = bf.reborder_from_last();
+            }
+        }
+    }
+}
+
+// ---- The bialternate functional (Hopf curves) ----------------------------------
+
+/// The bordered functional on the bialternate product, for Hopf curves:
+/// the same construction as [`BorderedFunctional`] applied to
+///
+/// ```text
+/// M(u, lambda) = 2 F_u (.) I,
+/// ```
+///
+/// whose eigenvalues are the pairwise sums of those of F_u. M is singular
+/// where a pair sums to zero: a Hopf point when the pair is +/- i omega, a
+/// neutral saddle when it is mu, -mu. So F = 0, h = 0 is a curve of Hopf
+/// points and neutral saddles together, of dimension n+2; which is which is
+/// read off the spectrum.
+///
+/// **Why this and not F_u^2 + omega^2 I** (the specification offers both): it
+/// is better conditioned, and omega is not an unknown, so the system stays at
+/// n+2 rather than n+3; omega is recovered from the spectrum. Delphi's choice.
+///
+/// **The price is dimension**: m = n(n-1)/2, so a solve is O(n^6) at worst;
+/// at the n <= 30 of section 1.3, tolerable.
+///
+/// **Gradients.** The same identity, `(h_x)_j = -psi^T (dM/dx_j) phi`, and M
+/// is LINEAR in A (every entry is an entry of A or a sum of two), so
+/// dM/dx_j = 2 (dA/dx_j) (.) I. dA/dx_j comes from central differences of the
+/// problem's Jacobian, two calls per component, rather than from the full
+/// second-derivative tensor (n(n+1)/2 B-forms per Jacobian). The identity is
+/// exact; only dA/dx carries finite-difference error. The reference gradients
+/// (two bordered solves per component) are a structurally different
+/// computation, so the tests' comparison remains a real one.
+pub struct BialternateFunctional<P: BifurcationProblem> {
+    problem: P,
+    n: usize,
+    m: usize,
+    solver: DirectBordered,
+    v: Vec<f64>,
+    w: Vec<f64>,
+    phi: Vec<f64>,
+    psi: Vec<f64>,
+    h: f64,
+    dual_h: f64,
+    have_last: bool,
+    /// Relative step for the finite-difference paths.
+    pub relative_step: f64,
+}
+
+impl<P: BifurcationProblem> BialternateFunctional<P> {
+    /// Needs n >= 2: at n = 1 the bialternate product is empty and no Hopf
+    /// point can exist.
+    pub fn new(problem: P) -> Result<Self, SolveStatus> {
+        let n = problem.state_dim();
+        let m = bialternate_dim(n);
+        if m == 0 {
+            return Err(SolveStatus::fail(
+                SolveCode::InvalidInput,
+                format!("bialternate functional: the bialternate product of a {n}x{n} matrix is empty, so no Hopf point can exist; at least two state variables are needed"),
+            ));
+        }
+        let mut e0 = vec![0.0; m];
+        e0[0] = 1.0;
+        Ok(Self {
+            problem,
+            n,
+            m,
+            solver: DirectBordered::new(),
+            v: e0.clone(),
+            w: e0,
+            phi: Vec::new(),
+            psi: Vec::new(),
+            h: 0.0,
+            dual_h: 0.0,
+            have_last: false,
+            relative_step: DEFAULT_REL_STEP,
+        })
+    }
+
+    pub fn problem(&self) -> &P {
+        &self.problem
+    }
+
+    /// m = n(n-1)/2.
+    pub fn bialternate_dim(&self) -> usize {
+        self.m
+    }
+
+    fn product_at(&self, u: &[f64], lambda: &[f64]) -> Matrix {
+        let mut a = Matrix::zeros(self.n, self.n);
+        self.problem.jacobian(u, lambda, &mut a);
+        bialternate(&a)
+    }
+
+    pub fn set_borders(&mut self, v: &[f64], w: &[f64]) -> Result<(), SolveStatus> {
+        if v.len() != self.m || w.len() != self.m {
+            return Err(SolveStatus::fail(
+                SolveCode::InvalidInput,
+                format!("bialternate functional: expected two borders of length {}, got {} and {}", self.m, v.len(), w.len()),
+            ));
+        }
+        self.v = v.to_vec();
+        self.w = w.to_vec();
+        self.have_last = false;
+        Ok(())
+    }
+
+    /// h at (u, lambda), keeping phi and psi.
+    pub fn evaluate(&mut self, u: &[f64], lambda: &[f64]) -> Result<f64, SolveStatus> {
+        self.have_last = false;
+        let mm = self.product_at(u, lambda);
+        let (phi, psi, h, dual_h) = bordered_pair(&mut self.solver, &mm, &self.v, &self.w)
+            .map_err(|e| SolveStatus::fail(e.code, format!("on the bialternate product: {}", e.detail)))?;
+        self.phi = phi;
+        self.psi = psi;
+        self.h = h;
+        self.dual_h = dual_h;
+        self.have_last = true;
+        Ok(h)
+    }
+
+    /// -psi^T (dM/dx) phi with dM/dx = 2 (dA/dx) (.) I, dA/dx by central
+    /// differences of the Jacobians `a_plus` and `a_minus`, 2h apart.
+    fn contracted(&self, a_plus: &Matrix, a_minus: &Matrix, h: f64) -> f64 {
+        let da = Matrix::from_fn(self.n, self.n, |i, j| (a_plus[(i, j)] - a_minus[(i, j)]) / (2.0 * h));
+        -dot(&self.psi, &bialternate(&da).mul_vec(&self.phi))
+    }
+
+    /// dh/du by the identity.
+    pub fn gradient_u(&mut self, u: &[f64], lambda: &[f64]) -> Result<Vec<f64>, SolveStatus> {
+        self.evaluate(u, lambda)?;
+        let (mut ap, mut am) = (Matrix::zeros(self.n, self.n), Matrix::zeros(self.n, self.n));
+        let mut x = u.to_vec();
+        let mut hu = vec![0.0; self.n];
+        for j in 0..self.n {
+            let h = step_for(u[j], self.relative_step);
+            x[j] = u[j] + h;
+            self.problem.jacobian(&x, lambda, &mut ap);
+            x[j] = u[j] - h;
+            self.problem.jacobian(&x, lambda, &mut am);
+            x[j] = u[j];
+            hu[j] = self.contracted(&ap, &am, h);
+        }
+        Ok(hu)
+    }
+
+    /// dh/dlambda by the identity.
+    pub fn gradient_lambda(&mut self, u: &[f64], lambda: &[f64]) -> Result<Vec<f64>, SolveStatus> {
+        self.evaluate(u, lambda)?;
+        let (mut ap, mut am) = (Matrix::zeros(self.n, self.n), Matrix::zeros(self.n, self.n));
+        let mut l = lambda.to_vec();
+        let mut hl = vec![0.0; lambda.len()];
+        for k in 0..lambda.len() {
+            let h = step_for(lambda[k], self.relative_step);
+            l[k] = lambda[k] + h;
+            self.problem.jacobian(u, &l, &mut ap);
+            l[k] = lambda[k] - h;
+            self.problem.jacobian(u, &l, &mut am);
+            l[k] = lambda[k];
+            hl[k] = self.contracted(&ap, &am, h);
+        }
+        Ok(hl)
+    }
+
+    /// dh/du by central differences of h: the independent reference.
+    pub fn gradient_u_by_fd(&mut self, u: &[f64], lambda: &[f64]) -> Result<Vec<f64>, SolveStatus> {
+        let mut x = u.to_vec();
+        let mut hu = vec![0.0; self.n];
+        for j in 0..self.n {
+            let h = step_for(u[j], self.relative_step);
+            x[j] = u[j] + h;
+            let hp = self.evaluate(&x, lambda)?;
+            x[j] = u[j] - h;
+            let hm = self.evaluate(&x, lambda)?;
+            x[j] = u[j];
+            hu[j] = (hp - hm) / (2.0 * h);
+        }
+        Ok(hu)
+    }
+
+    /// dh/dlambda by central differences of h.
+    pub fn gradient_lambda_by_fd(&mut self, u: &[f64], lambda: &[f64]) -> Result<Vec<f64>, SolveStatus> {
+        let mut l = lambda.to_vec();
+        let mut hl = vec![0.0; lambda.len()];
+        for k in 0..lambda.len() {
+            let h = step_for(lambda[k], self.relative_step);
+            l[k] = lambda[k] + h;
+            let hp = self.evaluate(u, &l)?;
+            l[k] = lambda[k] - h;
+            let hm = self.evaluate(u, &l)?;
+            l[k] = lambda[k];
+            hl[k] = (hp - hm) / (2.0 * h);
+        }
+        Ok(hl)
+    }
+
+    /// Borders from the SVD null vectors of M, not bootstrapped from a solve.
+    /// Needed where M is singular and the current borders fit badly - exactly
+    /// a codim-2 point, where the bootstrap solve is ill-conditioned and the
+    /// vectors it returns are not the null vectors at all. v = the right null
+    /// vector is not orthogonal to ker M and w = the left one is not in
+    /// range M, so the bordered matrix is nonsingular by construction.
+    pub fn seed_from_null_space(&mut self, u: &[f64], lambda: &[f64]) -> Result<(), SolveStatus> {
+        let mm = self.product_at(u, lambda);
+        let (right, _) = null_vector(&mm)?;
+        let (left, _) = null_vector(&mm.transpose())?;
+        let v = normalised(&right).ok_or_else(|| SolveStatus::fail(SolveCode::LinAlgError, "the right null vector is zero"))?;
+        let w = normalised(&left).ok_or_else(|| SolveStatus::fail(SolveCode::LinAlgError, "the left null vector is zero"))?;
+        self.set_borders(&v, &w)
+    }
+
+    /// Re-border on phi and psi from the last successful evaluation.
+    pub fn reborder_from_last(&mut self) -> Result<(), SolveStatus> {
+        if !self.have_last {
+            return Err(SolveStatus::fail(SolveCode::InvalidInput, "no successful evaluation to re-border from"));
+        }
+        let zero = || SolveStatus::fail(SolveCode::InvalidInput, "the bordered solve returned a zero vector");
+        let v = normalised(&self.phi).ok_or_else(zero)?;
+        let w = normalised(&self.psi).ok_or_else(zero)?;
+        self.set_borders(&v, &w)
+    }
+
+    pub fn phi(&self) -> &[f64] {
+        &self.phi
+    }
+
+    pub fn psi(&self) -> &[f64] {
+        &self.psi
+    }
+
+    pub fn h(&self) -> f64 {
+        self.h
+    }
+
+    /// h from the transposed solve; equal to h in exact arithmetic.
+    pub fn dual_h(&self) -> f64 {
+        self.dual_h
+    }
+
+    pub fn border_v(&self) -> &[f64] {
+        &self.v
+    }
+
+    pub fn border_w(&self) -> &[f64] {
+        &self.w
+    }
+}
+
+// ---- The Hopf curve (section 6.6)-------------------------------------------------
+
+/// A curve of Hopf points (and neutral saddles) in two parameters: F = 0,
+/// h = 0 in x = (u, lambda_p, lambda_q), structurally the fold curve with h
+/// in place of g, continued by the same engine. Re-borders at each recorded
+/// point like the fold curve.
+pub struct HopfCurveSystem<P: BifurcationProblem> {
+    functional: RefCell<BialternateFunctional<P>>,
+    frame: CurveFrame,
+    auto_reborder: Cell<bool>,
+}
+
+impl<P: BifurcationProblem> HopfCurveSystem<P> {
+    /// Continue Hopf points of `problem` in parameters `p` (primary) and `q`.
+    pub fn new(problem: P, lambda0: &[f64], p: usize, q: usize, options: &ContinuationOptions) -> Result<Self, SolveStatus> {
+        let frame = CurveFrame::new("Hopf curve", &problem, lambda0, p, q, options)?;
+        Ok(Self { functional: RefCell::new(BialternateFunctional::new(problem)?), frame, auto_reborder: Cell::new(true) })
+    }
+
+    pub fn state_dim(&self) -> usize {
+        self.frame.n
+    }
+
+    pub fn pack(&self, u: &[f64], value_p: f64, value_q: f64) -> Vec<f64> {
+        self.frame.pack(u, value_p, value_q)
+    }
+
+    pub fn lambda_at(&self, x: &[f64]) -> Vec<f64> {
+        self.frame.lambda_at(x)
+    }
+
+    /// Borders from the null space of M at x, falling back to a bootstrap
+    /// solve when that gives no usable system. The null space comes first:
+    /// at a codim-2 point M is singular, the default e_0 border leaves the
+    /// system ill-conditioned, and re-bordering on what comes back gives h of
+    /// order 1e9 instead of zero (Delphi).
+    pub fn seed_borders(&self, x: &[f64]) -> Result<(), SolveStatus> {
+        let (u, lambda) = (&x[..self.frame.n], self.lambda_at(x));
+        let mut bf = self.functional.borrow_mut();
+        if bf.seed_from_null_space(u, &lambda).is_ok() && bf.evaluate(u, &lambda).is_ok() {
+            return Ok(());
+        }
+        bf.evaluate(u, &lambda)?;
+        bf.reborder_from_last()
+    }
+
+    pub fn set_auto_reborder(&self, on: bool) {
+        self.auto_reborder.set(on);
+    }
+
+    pub fn functional(&self) -> std::cell::Ref<'_, BialternateFunctional<P>> {
+        self.functional.borrow()
+    }
+
+    /// omega at x from the spectrum; `None` where the pair making M singular
+    /// is real (a neutral saddle) or there is no pair on the axis.
+    pub fn omega_at(&self, x: &[f64]) -> Option<f64> {
+        let values = eigenvalues(&self.frame.state_jacobian(self.functional.borrow().problem(), x)).ok()?;
+        is_hopf_spectrum(&values, self.frame.eigenvalue_zero_tol)
+    }
+}
+
+impl<P: BifurcationProblem> DefiningSystem for HopfCurveSystem<P> {
+    fn system_dim(&self) -> usize {
+        self.frame.n + 2
+    }
+
+    fn active_parameter_index(&self) -> usize {
+        self.frame.n
+    }
+
+    fn residual(&self, x: &[f64], g: &mut [f64]) {
+        let n = self.frame.n;
+        let (u, lambda) = (&x[..n], self.lambda_at(x));
+        let mut bf = self.functional.borrow_mut();
+        bf.problem().residual(u, &lambda, &mut g[..n]);
+        g[n] = bf.evaluate(u, &lambda).unwrap_or(1e30);
+    }
+
+    fn jacobian(&self, x: &[f64], dg: &mut Matrix) {
+        let n = self.frame.n;
+        let (u, lambda) = (&x[..n], self.lambda_at(x));
+        let mut bf = self.functional.borrow_mut();
+        self.frame.equilibrium_rows(bf.problem(), x, dg);
+        // Row n: the Hopf condition [h_u | h_p | h_q]; zero if it fails.
+        if let Ok(hu) = bf.gradient_u(u, &lambda) {
+            for j in 0..n {
+                dg[(n, j)] = hu[j];
+            }
+            if let Ok(hl) = bf.gradient_lambda(u, &lambda) {
+                dg[(n, n)] = hl[self.frame.p];
+                dg[(n, n + 1)] = hl[self.frame.q];
+            }
+        }
+    }
+
+    fn test_function_count(&self) -> usize {
+        0
+    }
+
+    fn test_functions(&self, _x: &[f64], _tau: &[f64], _psi: &mut [f64]) {}
+
+    fn test_function_kind(&self, _i: usize) -> BifurcationKind {
+        BifurcationKind::None
+    }
+
+    fn process_singularity(&self, i: usize, _x: &[f64], _tau: &[f64]) -> Result<BifurcationInfo, String> {
+        Err(format!("Hopf curve: unknown test function {i}"))
+    }
+
+    fn decode(&self, x: &[f64]) -> CurvePoint {
+        self.frame.decode(self.functional.borrow().problem(), x)
+    }
+
+    fn point_accepted(&self, x: &[f64]) {
+        if self.auto_reborder.get() {
+            let mut bf = self.functional.borrow_mut();
+            if bf.evaluate(&x[..self.frame.n], &self.lambda_at(x)).is_ok() {
                 let _ = bf.reborder_from_last();
             }
         }

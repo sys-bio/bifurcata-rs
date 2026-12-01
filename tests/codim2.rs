@@ -14,7 +14,8 @@
 //! * The Brusselator, kept for the opposite reason: its g is identically 1
 //!   with borders e_0, so its gradient proves nothing, and the test says so.
 
-use bifurcata::codim2::{BorderedFunctional, FoldCurveSystem};
+use bifurcata::bialternate::bialternate;
+use bifurcata::codim2::{BialternateFunctional, BorderedFunctional, FoldCurveSystem, HopfCurveSystem};
 use bifurcata::continuation::{ContinuationEngine, ContinuationOptions, DefiningSystem};
 use bifurcata::matrix::{Matrix, norm_inf};
 use bifurcata::types::{BifurcationKind, Branch};
@@ -536,4 +537,266 @@ fn fold_curve_reborders_at_each_point() {
             assert!(v == [0.8, 0.6], "re-bordering off: v stays where it was put: {v:?}");
         }
     }
+}
+
+// ---- Codim-2: the bialternate functional ----
+
+/// The Brusselator with a third, slaved variable dz/dt = -z. The Hopf locus
+/// is unchanged (B = 1 + A^2, omega = A at (A, B/A, 0)), but at n = 3 the
+/// bialternate product is 3x3 instead of the 1x1 trace it is at n = 2, so the
+/// pair enumeration and the assembly of dM/dx are genuinely exercised.
+struct Brusselator3;
+
+impl BifurcationProblem for Brusselator3 {
+    fn state_dim(&self) -> usize {
+        3
+    }
+    fn parameter_count(&self) -> usize {
+        2
+    }
+    fn residual(&self, u: &[f64], lambda: &[f64], r: &mut [f64]) {
+        let (a, b) = (lambda[0], lambda[1]);
+        r[0] = a - (b + 1.0) * u[0] + u[0] * u[0] * u[1];
+        r[1] = b * u[0] - u[0] * u[0] * u[1];
+        r[2] = -u[2];
+    }
+    fn jacobian(&self, u: &[f64], lambda: &[f64], j: &mut Matrix) {
+        let b = lambda[1];
+        *j = Matrix::from_row_major(
+            3,
+            3,
+            &[-(b + 1.0) + 2.0 * u[0] * u[1], u[0] * u[0], 0.0, b - 2.0 * u[0] * u[1], -u[0] * u[0], 0.0, 0.0, 0.0, -1.0],
+        );
+    }
+}
+
+/// h's gradients against finite differences of h.
+fn check_h_gradients<P: BifurcationProblem>(bf: &mut BialternateFunctional<P>, u: &[f64], lambda: &[f64], what: &str, tol: f64) {
+    let h = bf.evaluate(u, lambda).unwrap_or_else(|e| panic!("{what}: h evaluates ({e})"));
+    close(bf.dual_h(), h, 1e-9, &format!("{what}: the primal and transposed solves agree on h"));
+    let hu = bf.gradient_u(u, lambda).unwrap();
+    let hu_fd = bf.gradient_u_by_fd(u, lambda).unwrap();
+    let d = max_abs_diff(&hu, &hu_fd);
+    assert!(d < tol, "{what}: h_u {hu:?} matches finite differences {hu_fd:?} (max |diff| = {d:.3e})");
+    assert!(norm_inf(&hu) > 1e-3, "{what}: h_u is not identically zero (|h_u|_inf = {:.3e})", norm_inf(&hu));
+    let hl = bf.gradient_lambda(u, lambda).unwrap();
+    let hl_fd = bf.gradient_lambda_by_fd(u, lambda).unwrap();
+    let d = max_abs_diff(&hl, &hl_fd);
+    assert!(d < tol, "{what}: h_lambda {hl:?} matches finite differences {hl_fd:?} (max |diff| = {d:.3e})");
+}
+
+#[test]
+fn the_bialternate_product_is_linear_in_a() {
+    // What makes dM/dx = 2 (dA/dx) (.) I exact. Asserted, not assumed: a
+    // constant term or a nonlinearity would quietly break the whole gradient.
+    let a = Matrix::from_fn(3, 3, |k, j| 1.0 + (k * 3 + j) as f64);
+    let b = Matrix::from_fn(3, 3, |k, j| 0.5 - 0.25 * k as f64 + 0.7 * j as f64);
+    let sum = Matrix::from_fn(3, 3, |k, j| a[(k, j)] + 2.5 * b[(k, j)]);
+    let (ba, bb, bs) = (bialternate(&a), bialternate(&b), bialternate(&sum));
+    let mut d = 0.0f64;
+    for k in 0..ba.rows() {
+        for j in 0..ba.cols() {
+            d = d.max((bs[(k, j)] - (ba[(k, j)] + 2.5 * bb[(k, j)])).abs());
+        }
+    }
+    close(d, 0.0, 1e-12, "the bialternate product is linear in A");
+}
+
+#[test]
+fn bialternate_gradients_on_the_brusselator() {
+    // At n = 2 the product is 1x1 (the trace): nearly trivial, kept as Delphi
+    // has it. The n = 3 and Goodwin cases below carry the weight.
+    let mut bf = BialternateFunctional::new(Brusselator).unwrap();
+    let u = Brusselator::equilibrium(1.0, 1.6);
+    check_h_gradients(&mut bf, &u, &[1.0, 1.6], "bialternate", 1e-5);
+}
+
+#[test]
+fn bialternate_gradients_at_n_3() {
+    let mut bf = BialternateFunctional::new(Brusselator3).unwrap();
+    assert_eq!(bf.bialternate_dim(), 3, "bialternate at n = 3: the product is 3x3, a real bordered solve");
+    check_h_gradients(&mut bf, &[1.0, 1.6, 0.3], &[1.0, 1.6], "bialternate at n = 3", 1e-5);
+}
+
+#[test]
+fn bialternate_gradients_on_a_non_symmetric_product() {
+    // Both Brusselators have a symmetric M, so phi = psi and swapping them
+    // in the gradient changed nothing (Delphi verified). Goodwin's cyclic
+    // chain has no such symmetry. (lambda = (1, 6) as in Delphi; Goodwin
+    // reads only lambda[0].)
+    let mut bf = BialternateFunctional::new(GoodwinProblem::new(3)).unwrap();
+    let (u, lambda) = ([0.6, 0.7, 0.8], [1.0, 6.0]);
+    bf.evaluate(&u, &lambda).unwrap();
+    let d = max_abs_diff(bf.phi(), bf.psi());
+    assert!(d > 1e-3, "non-symmetric: phi and psi genuinely differ here (max |phi - psi| = {d:.3e})");
+    check_h_gradients(&mut bf, &u, &lambda, "bialternate, non-symmetric", 1e-4);
+}
+
+// ---- Codim-2: continuing a Hopf curve ----
+//
+// The Brusselator's Hopf locus in (A, B) is B = 1 + A^2 with omega = A at
+// the equilibrium (A, B/A). Nothing in the library knows either fact.
+
+fn trace_brusselator_hopf<P: BifurcationProblem>(problem: P, u0: &[f64], what: &str) -> (Branch, Vec<Option<f64>>) {
+    let opts = ContinuationOptions { parameter_min: 0.4, parameter_max: 2.5, max_points: 600, ..ContinuationOptions::default() };
+    let sys = HopfCurveSystem::new(problem, &[1.0, 2.0], 0, 1, &opts).unwrap();
+    let x0 = sys.pack(u0, 1.0, 2.0);
+    sys.seed_borders(&x0).unwrap_or_else(|e| panic!("{what}: borders seeded ({e})"));
+    sys.set_auto_reborder(false);
+    check_defining_jacobian(&sys, &x0, what, 1e-5);
+    sys.set_auto_reborder(true);
+    let mut engine = ContinuationEngine::new(&sys, opts);
+    engine.initialise(&x0, 1).unwrap_or_else(|e| panic!("{what}: the starting point corrects onto the curve ({e})"));
+    engine.run();
+    let branch = engine.into_branch();
+    let omegas = branch.points.iter().map(|p| sys.omega_at(&sys.pack(&p.u, p.lambda[0], p.lambda[1]))).collect();
+    (branch, omegas)
+}
+
+fn check_omega_is_a(branch: &Branch, omegas: &[Option<f64>], what: &str) {
+    // The check that says the curve is Hopf points, not neutral saddles: the
+    // bialternate functional cannot tell them apart by itself.
+    let with_pair = omegas.iter().filter(|w| w.is_some()).count();
+    assert_eq!(with_pair, branch.points.len(), "{what}: every point carries an imaginary pair, so none is a neutral saddle");
+    let worst = branch.points.iter().zip(omegas).map(|(p, w)| (w.unwrap() - p.lambda[0]).abs()).fold(0.0, f64::max);
+    assert!(worst < 1e-7, "{what}: omega = A along it, the closed-form frequency (worst |diff| = {worst:.3e})");
+}
+
+#[test]
+fn hopf_curve_of_the_brusselator() {
+    let (branch, omegas) = trace_brusselator_hopf(Brusselator, &Brusselator::equilibrium(1.0, 2.0), "Hopf curve");
+    assert!(branch.points.len() > 20, "Hopf curve: traced ({} points)", branch.points.len());
+    let (lo, hi) = branch.points.iter().map(|p| p.lambda[0]).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    assert!(hi - lo > 0.5, "Hopf curve: it covered a real span of A ({lo:.4} to {hi:.4})");
+    let (mut wl, mut wu) = (0.0f64, 0.0f64);
+    for p in &branch.points {
+        let (a, b) = (p.lambda[0], p.lambda[1]);
+        wl = wl.max((b - (1.0 + a * a)).abs());
+        wu = wu.max((p.u[0] - a).abs()).max((p.u[1] - b / a).abs());
+    }
+    assert!(wl < 1e-8, "Hopf curve: B = 1 + A^2 at every point (worst |diff| = {wl:.3e})");
+    assert!(wu < 1e-8, "Hopf curve: the state is the equilibrium (A, B/A) throughout (worst |diff| = {wu:.3e})");
+    check_omega_is_a(&branch, &omegas, "Hopf curve");
+}
+
+#[test]
+fn hopf_curve_at_n_3() {
+    let (branch, omegas) = trace_brusselator_hopf(Brusselator3, &[1.0, 2.0, 0.0], "Hopf curve at n = 3");
+    let hi = branch.points.iter().map(|p| p.lambda[0]).fold(f64::NEG_INFINITY, f64::max);
+    assert!(hi > 2.0, "Hopf curve at n = 3: traced out to A = {hi:.4}");
+    let (mut wl, mut wz) = (0.0f64, 0.0f64);
+    for p in &branch.points {
+        wl = wl.max((p.lambda[1] - (1.0 + p.lambda[0] * p.lambda[0])).abs());
+        wz = wz.max(p.u[2].abs());
+    }
+    assert!(wl < 1e-8, "Hopf curve at n = 3: B = 1 + A^2 throughout (worst |diff| = {wl:.3e}), so the 3x3 assembly and its gradient are right");
+    assert!(wz < 1e-8, "Hopf curve at n = 3: z stays at zero (worst |diff| = {wz:.3e})");
+    check_omega_is_a(&branch, &omegas, "Hopf curve at n = 3");
+}
+
+/// The Brusselator with its decoupled variable FIRST: u = (z, x, y). The
+/// bialternate pairs are ordered (x,z), (y,z), (y,x), so M's null vector at a
+/// Hopf point is e_2 - orthogonal to the default border e_0, which makes the
+/// bordered matrix singular until the borders are taken from the null space.
+struct BrusselatorZFirst;
+
+impl BifurcationProblem for BrusselatorZFirst {
+    fn state_dim(&self) -> usize {
+        3
+    }
+    fn parameter_count(&self) -> usize {
+        2
+    }
+    fn residual(&self, u: &[f64], lambda: &[f64], r: &mut [f64]) {
+        let (a, b, x, y) = (lambda[0], lambda[1], u[1], u[2]);
+        r[0] = -u[0];
+        r[1] = a - (b + 1.0) * x + x * x * y;
+        r[2] = b * x - x * x * y;
+    }
+    fn jacobian(&self, u: &[f64], lambda: &[f64], j: &mut Matrix) {
+        let (b, x, y) = (lambda[1], u[1], u[2]);
+        *j = Matrix::from_row_major(3, 3, &[-1.0, 0.0, 0.0, 0.0, -(b + 1.0) + 2.0 * x * y, x * x, 0.0, b - 2.0 * x * y, -x * x]);
+    }
+}
+
+/// The Brusselator driving a third variable: dz/dt = x - A - z. z = 0 at the
+/// equilibrium and F_u is block triangular, so the Hopf locus is still
+/// B = 1 + A^2 with omega = A; but z now appears in the eigenvectors, so M's
+/// null vector rotates along the curve and re-bordering has work to do.
+struct BrusselatorDriven;
+
+impl BifurcationProblem for BrusselatorDriven {
+    fn state_dim(&self) -> usize {
+        3
+    }
+    fn parameter_count(&self) -> usize {
+        2
+    }
+    fn residual(&self, u: &[f64], lambda: &[f64], r: &mut [f64]) {
+        let (a, b) = (lambda[0], lambda[1]);
+        r[0] = a - (b + 1.0) * u[0] + u[0] * u[0] * u[1];
+        r[1] = b * u[0] - u[0] * u[0] * u[1];
+        r[2] = u[0] - a - u[2];
+    }
+    fn jacobian(&self, u: &[f64], lambda: &[f64], j: &mut Matrix) {
+        let b = lambda[1];
+        *j = Matrix::from_row_major(
+            3,
+            3,
+            &[-(b + 1.0) + 2.0 * u[0] * u[1], u[0] * u[0], 0.0, b - 2.0 * u[0] * u[1], -u[0] * u[0], 0.0, 1.0, 0.0, -1.0],
+        );
+    }
+}
+
+#[test]
+fn hopf_seed_takes_borders_from_the_null_space() {
+    // Not in Delphi's suite (found by mutation: skipping the null space
+    // passed everything, because in every other model here M's null vector
+    // is e_0 itself). With z first the bootstrap from e_0 borders cannot
+    // work: the bordered matrix is singular.
+    let opts = ContinuationOptions { parameter_min: 0.4, parameter_max: 2.5, max_points: 600, ..ContinuationOptions::default() };
+    let sys = HopfCurveSystem::new(BrusselatorZFirst, &[1.0, 2.0], 0, 1, &opts).unwrap();
+    let x0 = sys.pack(&[0.0, 1.0, 2.0], 1.0, 2.0);
+    sys.seed_borders(&x0).expect("z first: borders seeded from the null space of M");
+    let v = sys.functional().border_v().to_vec();
+    assert!(v[0].abs() < 1e-8 && (v[2].abs() - 1.0).abs() < 1e-8, "z first: the border is M's null vector e_2: {v:?}");
+    let mut engine = ContinuationEngine::new(&sys, opts);
+    engine.initialise(&x0, 1).expect("z first: initialised");
+    engine.run();
+    let branch = engine.into_branch();
+    let worst = branch.points.iter().map(|p| (p.lambda[1] - (1.0 + p.lambda[0] * p.lambda[0])).abs()).fold(0.0, f64::max);
+    assert!(branch.points.len() > 20 && worst < 1e-8, "z first: B = 1 + A^2 along {} points (worst |diff| = {worst:.3e})", branch.points.len());
+}
+
+#[test]
+fn hopf_curve_reborders_as_its_null_vector_rotates() {
+    // Not in Delphi's suite (found by mutation). With z driven by x, M's null
+    // vector turns along the curve; re-bordering keeps v on it, so v moves.
+    let opts = ContinuationOptions { parameter_min: 0.4, parameter_max: 2.5, max_points: 600, ..ContinuationOptions::default() };
+    let mut moved = Vec::new();
+    for on in [true, false] {
+        let sys = HopfCurveSystem::new(BrusselatorDriven, &[1.0, 2.0], 0, 1, &opts).unwrap();
+        let x0 = sys.pack(&[1.0, 2.0, 0.0], 1.0, 2.0);
+        sys.seed_borders(&x0).unwrap();
+        // The seed is M's right and left null vectors: M v = 0, M^T w = 0.
+        // Here M is not symmetric, so taking one for the other shows (found
+        // by mutation: a wrong but valid complement passes every curve test).
+        let mut j = Matrix::zeros(3, 3);
+        BrusselatorDriven.jacobian(&[1.0, 2.0, 0.0], &[1.0, 2.0], &mut j);
+        let m = bialternate(&j);
+        let (v, w) = (sys.functional().border_v().to_vec(), sys.functional().border_w().to_vec());
+        assert!(norm_inf(&m.mul_vec(&v)) < 1e-8, "seed: M v = 0 for the border v = {v:?}");
+        assert!(norm_inf(&m.mul_transpose_vec(&w)) < 1e-8, "seed: M^T w = 0 for the border w = {w:?}");
+        sys.set_auto_reborder(on);
+        let seeded = sys.functional().border_v().to_vec();
+        let mut engine = ContinuationEngine::new(&sys, opts.clone());
+        engine.initialise(&x0, 1).unwrap();
+        engine.run();
+        let branch = engine.into_branch();
+        let worst = branch.points.iter().map(|p| (p.lambda[1] - (1.0 + p.lambda[0] * p.lambda[0])).abs()).fold(0.0, f64::max);
+        assert!(branch.points.len() > 20 && worst < 1e-8, "driven z (re-border {on}): B = 1 + A^2 along {} points (worst |diff| = {worst:.3e})", branch.points.len());
+        moved.push(max_abs_diff(&seeded, sys.functional().border_v()));
+    }
+    assert!(moved[0] > 1e-2, "re-bordering on: v followed the rotating null vector (moved {:.3e})", moved[0]);
+    assert!(moved[1] == 0.0, "re-bordering off: v stayed where it was seeded (moved {:.3e})", moved[1]);
 }
