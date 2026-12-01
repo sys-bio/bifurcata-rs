@@ -213,10 +213,13 @@ no callback-only access) so they cross that boundary easily.
 
 ## Next session
 
-**M4 is done** (December 2026). The plan's next row is the **Review**: decide
-on stages 4-6 (periodic orbits, cycle bifurcations, automatic diagrams). The
-web app (M5) stays low priority: the focus is the library. Small follow-ups
-worth doing before or alongside that decision:
+**M6: periodic orbits** (Stage 4), decided December 2026 at the plan's
+Review; then M7 (cycle codim-2) and M8 (automatic diagrams). **Start with
+`docs/m6-briefing.md`**: scope, what to read in Delphi, the 12 test suites,
+the 8 `cyc_*` baselines, seven decisions to settle first, and an order of
+work. The web app (M5) stays low priority: the focus is the library.
+
+Small M4 follow-ups, to fit in where convenient:
 
 - a range for a codim-2 curve's **second parameter** (`CurveRun` bounds only
   the first; see "Numerical facts");
