@@ -46,13 +46,14 @@
 
 use std::cell::{Cell, RefCell};
 
+use crate::bialternate::{hopf_test_function, is_hopf_spectrum, is_neutral_saddle_spectrum};
 use crate::bordered::{BorderedSolver, DirectBordered};
 use crate::continuation::{ContinuationOptions, DefiningSystem};
 use crate::derivatives::FdDirectional;
 use crate::linalg::{eigenvalues, unstable_dimension};
 use crate::matrix::{Matrix, dot, norm2};
 use crate::problem::BifurcationProblem;
-use crate::types::{BifurcationInfo, BifurcationKind, CurvePoint, SolveCode, SolveStatus};
+use crate::types::{BifurcationInfo, BifurcationKind, Confidence, CurvePoint, SolveCode, SolveStatus};
 
 /// Relative step for the finite-difference paths: the parameter derivative of
 /// the Jacobian and the reference gradients of g. Absolute below magnitude 1.
@@ -401,6 +402,58 @@ impl<P: BifurcationProblem> FoldCurveSystem<P> {
     pub fn functional(&self) -> std::cell::Ref<'_, BorderedFunctional<P>> {
         self.functional.borrow()
     }
+
+    fn state_jacobian(&self, x: &[f64]) -> Matrix {
+        let mut a = Matrix::zeros(self.n, self.n);
+        self.functional.borrow().problem().jacobian(&x[..self.n], &self.lambda_at(x), &mut a);
+        a
+    }
+
+    /// phi and psi from a bordered solve at x, as unit vectors, with their
+    /// inner product. Their signs are not the eigensolver's lottery: phi is
+    /// pinned by v'phi = 1 and psi by w'psi = 1 with borders carried along the
+    /// curve, so both vary continuously, which is what lets quantities built
+    /// on them serve as test functions at all.
+    fn null_vectors_at(&self, x: &[f64]) -> Option<NullVectors> {
+        let mut bf = self.functional.borrow_mut();
+        bf.evaluate(&x[..self.n], &self.lambda_at(x)).ok()?;
+        let q = normalised(bf.phi())?;
+        let p = normalised(bf.psi())?;
+        let inner = dot(&p, &q);
+        Some(NullVectors { q, p, inner })
+    }
+}
+
+/// Test-function slots on a fold curve.
+const TF_CUSP: usize = 0;
+const TF_BT: usize = 1;
+const TF_ZH: usize = 2;
+
+/// A cusp has a = 0; a sign change with |a| above this is a's pole at a BT.
+const CUSP_A_TOL: f64 = 1e-3;
+
+/// Unit right and left null vectors (q, p) and <p, q>.
+struct NullVectors {
+    q: Vec<f64>,
+    p: Vec<f64>,
+    inner: f64,
+}
+
+impl NullVectors {
+    /// a = 1/2 <p, B(q,q)> / <p, q>: the fold coefficient with p scaled so
+    /// that <p, q> = 1. At a BT, <p, q> -> 0 and a has a POLE, not a zero;
+    /// rescaling does not help (a <p,q> vanishes there too), so the
+    /// ambiguity is resolved in process_singularity by the size of a.
+    fn fold_coefficient<P: BifurcationProblem>(&self, sys: &FoldCurveSystem<P>, x: &[f64]) -> Option<f64> {
+        if self.inner == 0.0 {
+            return None;
+        }
+        let bf = sys.functional.borrow();
+        let mut fd = FdDirectional::new(bf.problem());
+        fd.relative_step = bf.derivative_step;
+        let bqq = fd.d2(&x[..sys.n], &sys.lambda_at(x), &self.q);
+        Some(0.5 * dot(&self.p, &bqq) / self.inner)
+    }
 }
 
 impl<P: BifurcationProblem> DefiningSystem for FoldCurveSystem<P> {
@@ -456,17 +509,102 @@ impl<P: BifurcationProblem> DefiningSystem for FoldCurveSystem<P> {
     }
 
     fn test_function_count(&self) -> usize {
-        0
+        3
     }
 
-    fn test_functions(&self, _x: &[f64], _tau: &[f64], _psi: &mut [f64]) {}
-
-    fn test_function_kind(&self, _i: usize) -> BifurcationKind {
-        BifurcationKind::None
+    fn test_functions(&self, x: &[f64], _tau: &[f64], psi: &mut [f64]) {
+        psi.iter_mut().for_each(|v| *v = 0.0);
+        let Some(nv) = self.null_vectors_at(x) else {
+            return;
+        };
+        // CP: the fold coefficient, zero where the fold degenerates into a cusp.
+        psi[TF_CUSP] = nv.fold_coefficient(self, x).unwrap_or(0.0);
+        // BT: <psi^, phi^>. Where the right and left null vectors go
+        // orthogonal the zero eigenvalue is no longer simple (a 2x2 Jordan
+        // block). Both are unit vectors, so this stays in [-1, 1].
+        psi[TF_BT] = nv.inner;
+        // ZH: the normalised bialternate determinant of F_u. It also vanishes
+        // at a BT (the double zero is a pair summing to zero) and for a real
+        // pair mu, -mu: process_singularity sorts these apart.
+        psi[TF_ZH] = hopf_test_function(&self.state_jacobian(x));
     }
 
-    fn process_singularity(&self, i: usize, _x: &[f64], _tau: &[f64]) -> Result<BifurcationInfo, String> {
-        Err(format!("fold curve: unknown test function {i}"))
+    fn test_function_kind(&self, i: usize) -> BifurcationKind {
+        match i {
+            TF_CUSP => BifurcationKind::Cusp,
+            TF_BT => BifurcationKind::BogdanovTakens,
+            TF_ZH => BifurcationKind::ZeroHopf,
+            _ => BifurcationKind::None,
+        }
+    }
+
+    fn process_singularity(&self, i: usize, x: &[f64], _tau: &[f64]) -> Result<BifurcationInfo, String> {
+        let values = eigenvalues(&self.state_jacobian(x)).map_err(|e| format!("the eigenvalue computation failed at the located point: {}", e.detail))?;
+        // The two eigenvalues nearest zero separate the three kinds.
+        let mut moduli: Vec<f64> = values.iter().map(|z| z.modulus()).collect();
+        moduli.sort_by(f64::total_cmp);
+        let smallest = moduli.first().copied().unwrap_or(f64::INFINITY);
+        let second = moduli.get(1).copied().unwrap_or(f64::INFINITY);
+        let tol = self.eigenvalue_zero_tol.sqrt();
+        if smallest > tol {
+            return Err(format!("this is meant to be a fold curve, but the smallest eigenvalue modulus here is {smallest:.3e}, so F_u is not singular"));
+        }
+
+        let mut info = BifurcationInfo { point: self.decode(x), confidence: Confidence::Spectrum, ..Default::default() };
+        let nv = self.null_vectors_at(x).ok_or("the bordered solve failed at the located point")?;
+
+        match i {
+            TF_CUSP => {
+                // a changes sign at a genuine cusp and ALSO through its pole at
+                // a BT, where <psi, phi> -> 0. Only the first has a small |a|.
+                let a = nv.fold_coefficient(self, x).ok_or("the fold coefficient could not be formed here")?;
+                if a.abs() > CUSP_A_TOL {
+                    return Err(format!(
+                        "the fold coefficient changed sign through its pole rather than through zero (a = {a:.3e}, inner product = {:.3e}): a Bogdanov-Takens point is being passed, not a cusp",
+                        nv.inner
+                    ));
+                }
+                info.kind = BifurcationKind::Cusp;
+                info.normal_form.set("a", a);
+                info.confidence = Confidence::Coefficient;
+                info.detail = format!("cusp: the fold coefficient a = {a:.3e} vanishes, so the two folds meeting here annihilate");
+            }
+            TF_BT => {
+                // A genuine BT has a DOUBLE zero; otherwise the null vectors
+                // went orthogonal for some other reason.
+                if second > tol {
+                    return Err(format!(
+                        "the null vectors became orthogonal but the second smallest eigenvalue modulus is {second:.3e}, so the zero eigenvalue is still simple and this is not a Bogdanov-Takens point"
+                    ));
+                }
+                info.kind = BifurcationKind::BogdanovTakens;
+                info.normal_form.set("innerProduct", nv.inner);
+                info.detail = format!(
+                    "Bogdanov-Takens: a double zero eigenvalue (moduli {smallest:.3e} and {second:.3e}), with the null vectors orthogonal to {:.3e}",
+                    nv.inner
+                );
+            }
+            TF_ZH => {
+                // Three possible causes of a bialternate zero, in turn.
+                if second <= tol {
+                    return Err(format!(
+                        "the bialternate determinant vanished because the zero eigenvalue is double (moduli {smallest:.3e} and {second:.3e}), which is a Bogdanov-Takens point and is reported by its own test function"
+                    ));
+                }
+                if let Some(omega) = is_hopf_spectrum(&values, self.eigenvalue_zero_tol) {
+                    info.kind = BifurcationKind::ZeroHopf;
+                    info.normal_form.set("omega", omega);
+                    info.detail = format!("zero-Hopf: a zero eigenvalue coexists with an imaginary pair, omega = {omega:.6}");
+                } else if is_neutral_saddle_spectrum(&values, self.eigenvalue_zero_tol) {
+                    info.kind = BifurcationKind::NeutralSaddle;
+                    info.detail = "neutral saddle on the fold curve: two real eigenvalues sum to zero, which is not a bifurcation".to_owned();
+                } else {
+                    return Err("the bialternate determinant vanished but the spectrum is neither an imaginary pair nor a real pair summing to zero".to_owned());
+                }
+            }
+            _ => return Err(format!("fold curve: unknown test function {i}")),
+        }
+        Ok(info)
     }
 
     fn decode(&self, x: &[f64]) -> CurvePoint {

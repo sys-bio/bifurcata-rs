@@ -17,7 +17,7 @@
 use bifurcata::codim2::{BorderedFunctional, FoldCurveSystem};
 use bifurcata::continuation::{ContinuationEngine, ContinuationOptions, DefiningSystem};
 use bifurcata::matrix::{Matrix, norm_inf};
-use bifurcata::types::Branch;
+use bifurcata::types::{BifurcationKind, Branch};
 use bifurcata::problem::BifurcationProblem;
 use bifurcata::test_problems::{Brusselator, GoodwinProblem};
 
@@ -94,6 +94,61 @@ impl BifurcationProblem for CuspPlusSlave {
     }
     fn jacobian(&self, u: &[f64], lambda: &[f64], j: &mut Matrix) {
         *j = Matrix::from_row_major(2, 2, &[lambda[1] - 3.0 * u[0] * u[0], 0.0, 0.0, -1.0]);
+    }
+}
+
+/// The Bogdanov-Takens normal form: dx/dt = y, dy/dt = b1 + b2 x + x^2 + x y.
+/// Parameters [b1, b2].
+///
+/// On equilibria A = [[0, 1], [b2 + 2x, x]], so folds have b2 = -2x and
+/// b1 = x^2: the parabola b1 = b2^2/4. There A = [[0,1],[0,x]] with
+/// eigenvalues 0 and x, so the zero is double at x = 0: the BT at (0, 0).
+/// <p, q> = -x vanishes linearly there, and the fold coefficient, carrying
+/// 1/<p,q>, has a pole: the trap the cusp test must not fall into.
+struct BogdanovTakensNF;
+
+impl BifurcationProblem for BogdanovTakensNF {
+    fn state_dim(&self) -> usize {
+        2
+    }
+    fn parameter_count(&self) -> usize {
+        2
+    }
+    fn residual(&self, u: &[f64], lambda: &[f64], r: &mut [f64]) {
+        r[0] = u[1];
+        r[1] = lambda[0] + lambda[1] * u[0] + u[0] * u[0] + u[0] * u[1];
+    }
+    fn jacobian(&self, u: &[f64], lambda: &[f64], j: &mut Matrix) {
+        *j = Matrix::from_row_major(2, 2, &[0.0, 1.0, lambda[1] + 2.0 * u[0] + u[1], u[0]]);
+    }
+}
+
+/// Zero-Hopf by construction: the cusp normal form in x, plus a decoupled
+/// (y, z) block with eigenvalues (l2 - c) +/- i w. On the fold curve at
+/// l2 = c a zero coexists with +/- i w: a ZH placed where it is wanted, at
+/// l2 = 1.5 with omega = 2. The null vectors stay (1, 0, 0), so the BT test
+/// is 1 and the fold coefficient is -3x: only the ZH branch is exercised.
+struct ZeroHopfModel;
+
+const ZH_C: f64 = 1.5;
+const ZH_W: f64 = 2.0;
+
+impl BifurcationProblem for ZeroHopfModel {
+    fn state_dim(&self) -> usize {
+        3
+    }
+    fn parameter_count(&self) -> usize {
+        2
+    }
+    fn residual(&self, u: &[f64], lambda: &[f64], r: &mut [f64]) {
+        let mu = lambda[1] - ZH_C;
+        r[0] = lambda[0] + lambda[1] * u[0] - u[0] * u[0] * u[0];
+        r[1] = mu * u[1] - ZH_W * u[2];
+        r[2] = ZH_W * u[1] + mu * u[2];
+    }
+    fn jacobian(&self, u: &[f64], lambda: &[f64], j: &mut Matrix) {
+        let mu = lambda[1] - ZH_C;
+        *j = Matrix::from_row_major(3, 3, &[lambda[1] - 3.0 * u[0] * u[0], 0.0, 0.0, 0.0, mu, -ZH_W, 0.0, ZH_W, mu]);
     }
 }
 
@@ -344,6 +399,117 @@ fn fold_curve_jacobian_on_a_non_symmetric_problem() {
     let x = sys.pack(&[-1.1, 0.9], 0.6, -0.2);
     sys.seed_borders(&x).unwrap();
     check_defining_jacobian(&sys, &x, "Coupled2 fold system, parameters swapped", 1e-6);
+}
+
+// ---- Codim-2: cusp, Bogdanov-Takens and zero-Hopf detection ----
+
+fn run_fold_curve<P: BifurcationProblem>(problem: P, lambda0: &[f64], u0: &[f64], (value_p, value_q): (f64, f64), direction: i32, opts: ContinuationOptions, what: &str) -> Branch {
+    let sys = FoldCurveSystem::new(problem, lambda0, 1, 0, &opts).unwrap();
+    let x0 = sys.pack(u0, value_p, value_q);
+    sys.seed_borders(&x0).unwrap_or_else(|e| panic!("{what}: borders seeded ({e})"));
+    let mut engine = ContinuationEngine::new(sys, opts);
+    engine.initialise(&x0, direction).unwrap_or_else(|e| panic!("{what}: initialised ({e})"));
+    engine.run();
+    engine.into_branch()
+}
+
+fn count(branch: &Branch, kind: BifurcationKind) -> usize {
+    branch.bifurcations.iter().filter(|b| b.kind == kind).count()
+}
+
+#[test]
+fn cusp_detected_on_the_cusp_normal_form() {
+    // Parametrised by u the fold curve is l2 = 3u^2, l1 = -2u^3: smooth
+    // through the origin, so continuation runs straight through the cusp and
+    // a = -3u changes sign there.
+    let opts = ContinuationOptions { parameter_min: -0.5, parameter_max: 1.5, max_points: 600, ..ContinuationOptions::default() };
+    let u_star = (1.0f64 / 3.0).sqrt();
+    let branch = run_fold_curve(CuspNF, &[0.0, 1.0], &[u_star], (1.0, -2.0 * u_star.powi(3)), -1, opts, "cusp detection");
+    let cusps: Vec<_> = branch.bifurcations.iter().filter(|b| b.kind == BifurcationKind::Cusp).collect();
+    assert!(!cusps.is_empty(), "cusp detection: a cusp was found ({} bifurcations in all)", branch.bifurcations.len());
+    let best = cusps.iter().map(|b| b.point.lambda[1].abs()).fold(f64::INFINITY, f64::min);
+    assert!(best < 1e-4, "cusp detection: it sits at l2 = 0, the analytic cusp point (|l2| = {best:.3e})");
+}
+
+#[test]
+fn bogdanov_takens_detected_and_not_mistaken_for_a_cusp() {
+    // Through (b1, b2) = (0, 0) the fold coefficient changes sign through its
+    // POLE: a BT must be reported and a cusp must not.
+    let opts = ContinuationOptions { parameter_min: -1.5, parameter_max: 1.5, max_points: 600, ..ContinuationOptions::default() };
+    // x = 0.5 gives b2 = -1, b1 = 0.25, y = 0.
+    let branch = run_fold_curve(BogdanovTakensNF, &[0.25, -1.0], &[0.5, 0.0], (-1.0, 0.25), 1, opts, "BT detection");
+
+    let worst = branch.points.iter().map(|p| (p.lambda[0] - p.lambda[1] * p.lambda[1] / 4.0).abs()).fold(0.0, f64::max);
+    assert!(worst < 1e-8, "BT detection: the curve is the parabola b1 = b2^2/4 (worst |diff| = {worst:.3e})");
+
+    let bts: Vec<_> = branch.bifurcations.iter().filter(|b| b.kind == BifurcationKind::BogdanovTakens).collect();
+    assert!(!bts.is_empty(), "BT detection: a Bogdanov-Takens point was found");
+    let best = bts.iter().map(|b| b.point.lambda[1].abs()).fold(f64::INFINITY, f64::min);
+    assert!(best < 1e-4, "BT detection: it sits at b2 = 0, the analytic BT point (|b2| = {best:.3e})");
+    assert_eq!(count(&branch, BifurcationKind::Cusp), 0, "BT detection: NO cusp reported - the fold coefficient changes sign through its pole, not through zero");
+    assert_eq!(count(&branch, BifurcationKind::ZeroHopf), 0, "BT detection: no zero-Hopf either - the bialternate determinant vanishes at a double zero too");
+    // The bialternate zero at the double eigenvalue would otherwise come out
+    // as a neutral saddle (two real eigenvalues, both 0, summing to zero).
+    // Counting everything is what makes its suppression visible.
+    let kinds: Vec<_> = branch.bifurcations.iter().map(|b| b.kind).collect();
+    assert_eq!(branch.bifurcations.len(), 1, "BT detection: exactly one bifurcation on the whole curve, the bialternate zero suppressed rather than relabelled: {kinds:?}");
+}
+
+#[test]
+fn bogdanov_takens_declines_name_their_reasons() {
+    // Not in Delphi's suite. At the BT both the cusp and the ZH test
+    // functions change sign too; each must be declined for the RIGHT reason.
+    // (Without the ZH double-zero guard the later spectrum checks still
+    // decline it, so the count above cannot tell; found by mutation.)
+    let opts = ContinuationOptions { parameter_min: -1.5, parameter_max: 1.5, max_points: 600, ..ContinuationOptions::default() };
+    let sys = FoldCurveSystem::new(BogdanovTakensNF, &[0.25, -1.0], 1, 0, &opts).unwrap();
+    let x0 = sys.pack(&[0.5, 0.0], -1.0, 0.25);
+    sys.seed_borders(&x0).unwrap();
+    let mut engine = ContinuationEngine::new(sys, opts);
+    let declined = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sink = declined.clone();
+    engine.on_declined(move |d| sink.borrow_mut().push((d.kind, d.detail.clone())));
+    engine.initialise(&x0, 1).unwrap();
+    engine.run();
+    let declined = declined.borrow();
+    let cusp = declined.iter().find(|(k, _)| *k == BifurcationKind::Cusp).expect("the cusp test's sign change at the BT was declined");
+    assert!(cusp.1.contains("pole"), "the cusp candidate is declined as a's pole: {}", cusp.1);
+    let zh = declined.iter().find(|(k, _)| *k == BifurcationKind::ZeroHopf).expect("the ZH test's sign change at the BT was declined");
+    assert!(zh.1.contains("double"), "the ZH candidate is declined because the zero is double: {}", zh.1);
+}
+
+#[test]
+fn fold_coefficient_along_the_bogdanov_takens_curve() {
+    // Not in Delphi's suite: the VALUE of the cusp test function, which no
+    // detection test reads (dropping the division by <p,q>, or forming
+    // B(p,p) for B(q,q), passed them all; found by mutation). On the BT
+    // normal form's fold curve q = (1,0), p ~ (-x, 1), B(q,q) = (0, 2), so
+    // a = 1/2 <p,B(q,q)> / <p,q> = -1/x: |a| = 1/|x| whatever the signs of p
+    // and q. <p,q> != 1 here, unlike the cusp normal form's.
+    let opts = ContinuationOptions { parameter_min: -1.5, parameter_max: 1.5, max_points: 600, ..ContinuationOptions::default() };
+    let branch = run_fold_curve(BogdanovTakensNF, &[0.25, -1.0], &[0.5, 0.0], (-1.0, 0.25), 1, opts, "fold coefficient");
+    let mut checked = 0;
+    for p in branch.points.iter().filter(|p| p.u[0].abs() > 0.1) {
+        let a = p.test_functions[0];
+        let expected = 1.0 / p.u[0].abs();
+        assert!((a.abs() - expected).abs() < 1e-5 * expected, "fold coefficient at x = {:.4}: |a| = {:.8}, closed form 1/|x| = {expected:.8}", p.u[0], a.abs());
+        checked += 1;
+    }
+    assert!(checked > 10, "fold coefficient: checked at {checked} points");
+}
+
+#[test]
+fn zero_hopf_detected_where_it_was_built() {
+    let opts = ContinuationOptions { parameter_min: 0.5, parameter_max: 2.5, max_points: 600, ..ContinuationOptions::default() };
+    let u_star = (1.0f64 / 3.0).sqrt();
+    let branch = run_fold_curve(ZeroHopfModel, &[0.0, 1.0], &[u_star, 0.0, 0.0], (1.0, -2.0 * u_star.powi(3)), 1, opts, "ZH detection");
+    let zhs: Vec<_> = branch.bifurcations.iter().filter(|b| b.kind == BifurcationKind::ZeroHopf).collect();
+    assert!(!zhs.is_empty(), "ZH detection: a zero-Hopf point was found");
+    let best_l = zhs.iter().map(|b| (b.point.lambda[1] - ZH_C).abs()).fold(f64::INFINITY, f64::min);
+    let best_w = zhs.iter().map(|b| (b.normal_form.get_or("omega", 0.0) - ZH_W).abs()).fold(f64::INFINITY, f64::min);
+    assert!(best_l < 1e-5, "ZH detection: at l2 = {ZH_C}, where the pair becomes imaginary by construction (|diff| = {best_l:.3e})");
+    assert!(best_w < 1e-5, "ZH detection: with omega = {ZH_W}, the frequency the model was built with (|diff| = {best_w:.3e})");
+    assert_eq!(count(&branch, BifurcationKind::BogdanovTakens), 0, "ZH detection: not mistaken for a BT - the zero eigenvalue here is simple");
 }
 
 #[test]
