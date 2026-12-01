@@ -129,6 +129,13 @@ pub trait DefiningSystem {
 
     /// Unpack x for reporting.
     fn decode(&self, x: &[f64]) -> CurvePoint;
+
+    /// Called once per recorded point (the start, then each accepted step),
+    /// after it is decoded and before detection runs: never inside a
+    /// corrector or a bisection. A system whose residual depends on internal
+    /// state that should follow the curve - the borders of a codimension-2
+    /// functional - updates it here. Default: nothing.
+    fn point_accepted(&self, _x: &[f64]) {}
 }
 
 impl<T: DefiningSystem + ?Sized> DefiningSystem for &T {
@@ -158,6 +165,9 @@ impl<T: DefiningSystem + ?Sized> DefiningSystem for &T {
     }
     fn decode(&self, x: &[f64]) -> CurvePoint {
         (**self).decode(x)
+    }
+    fn point_accepted(&self, x: &[f64]) {
+        (**self).point_accepted(x)
     }
 }
 
@@ -780,6 +790,7 @@ impl<S: DefiningSystem> ContinuationEngine<S> {
         }
         let abort = self.on_point.as_mut().is_some_and(|f| f(&p));
         self.branch.add_point(p);
+        self.system.point_accepted(&self.x);
         abort
     }
 

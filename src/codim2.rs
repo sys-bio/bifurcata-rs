@@ -44,11 +44,15 @@
 //! vectors are the borders that keep the bordered matrix best conditioned),
 //! and must never mix values or gradients computed under different borders.
 
+use std::cell::{Cell, RefCell};
+
 use crate::bordered::{BorderedSolver, DirectBordered};
+use crate::continuation::{ContinuationOptions, DefiningSystem};
 use crate::derivatives::FdDirectional;
+use crate::linalg::{eigenvalues, unstable_dimension};
 use crate::matrix::{Matrix, dot, norm2};
 use crate::problem::BifurcationProblem;
-use crate::types::{SolveCode, SolveStatus};
+use crate::types::{BifurcationInfo, BifurcationKind, CurvePoint, SolveCode, SolveStatus};
 
 /// Relative step for the finite-difference paths: the parameter derivative of
 /// the Jacobian and the reference gradients of g. Absolute below magnitude 1.
@@ -277,5 +281,215 @@ impl<P: BifurcationProblem> BorderedFunctional<P> {
 
     pub fn border_w(&self) -> &[f64] {
         &self.w
+    }
+}
+
+// ---- The fold curve (section 6.6) ------------------------------------------------
+
+/// A curve of folds in two parameters, by the minimally augmented system
+///
+/// ```text
+/// F(u, lambda) = 0     n equations
+/// g(u, lambda) = 0     1 equation
+/// ```
+///
+/// in x = (u, lambda_p, lambda_q), so N = n+2: exactly the shape
+/// [`DefiningSystem`] wants, and the PALC engine continues it unchanged.
+/// lambda_p is the primary parameter (`active_parameter_index`), the one the
+/// engine's parameter bounds apply to.
+///
+/// **The borders are state.** g is defined relative to its borders, so the
+/// system re-borders on the current phi and psi at each recorded point
+/// ([`DefiningSystem::point_accepted`]), keeping the bordered matrix well
+/// conditioned as the null direction rotates. Never inside a corrector:
+/// Newton would chase a moving target. The functional sits in a `RefCell`
+/// because evaluating g updates phi and psi even from `&self` methods.
+pub struct FoldCurveSystem<P: BifurcationProblem> {
+    functional: RefCell<BorderedFunctional<P>>,
+    /// The full parameter vector; slots p and q are overwritten from x.
+    lambda: Vec<f64>,
+    p: usize,
+    q: usize,
+    n: usize,
+    eigenvalue_zero_tol: f64,
+    auto_reborder: Cell<bool>,
+}
+
+impl<P: BifurcationProblem> FoldCurveSystem<P> {
+    /// Continue folds of `problem` in parameters `p` (primary) and `q`, the
+    /// others held at `lambda0`.
+    pub fn new(problem: P, lambda0: &[f64], p: usize, q: usize, options: &ContinuationOptions) -> Result<Self, SolveStatus> {
+        if p == q {
+            return Err(SolveStatus::fail(
+                SolveCode::InvalidInput,
+                format!("fold curve: the two parameters must differ (both are {p}); a fold curve needs two independent parameters to unfold in"),
+            ));
+        }
+        if lambda0.len() != problem.parameter_count() {
+            return Err(SolveStatus::fail(
+                SolveCode::InvalidInput,
+                format!("fold curve: lambda has {} entries, the problem has {} parameters", lambda0.len(), problem.parameter_count()),
+            ));
+        }
+        if p >= lambda0.len() || q >= lambda0.len() {
+            return Err(SolveStatus::fail(
+                SolveCode::InvalidInput,
+                format!("fold curve: parameter index out of range ({p}, {q}; {} parameters)", lambda0.len()),
+            ));
+        }
+        let n = problem.state_dim();
+        Ok(Self {
+            functional: RefCell::new(BorderedFunctional::new(problem)?),
+            lambda: lambda0.to_vec(),
+            p,
+            q,
+            n,
+            eigenvalue_zero_tol: options.eigenvalue_zero_tol,
+            auto_reborder: Cell::new(true),
+        })
+    }
+
+    pub fn state_dim(&self) -> usize {
+        self.n
+    }
+
+    pub fn parameter_p(&self) -> usize {
+        self.p
+    }
+
+    pub fn parameter_q(&self) -> usize {
+        self.q
+    }
+
+    /// x from a state and the values of parameters p and q.
+    pub fn pack(&self, u: &[f64], value_p: f64, value_q: f64) -> Vec<f64> {
+        let mut x = u.to_vec();
+        x.push(value_p);
+        x.push(value_q);
+        x
+    }
+
+    /// The full parameter vector at x.
+    pub fn lambda_at(&self, x: &[f64]) -> Vec<f64> {
+        let mut l = self.lambda.clone();
+        l[self.p] = x[self.n];
+        l[self.q] = x[self.n + 1];
+        l
+    }
+
+    /// Set the borders from the vectors of a bordered solve at x. Call before
+    /// starting a curve: the default borders e_0 are poor whenever the null
+    /// direction is nearly orthogonal to the first coordinate.
+    pub fn seed_borders(&self, x: &[f64]) -> Result<(), SolveStatus> {
+        let mut bf = self.functional.borrow_mut();
+        bf.evaluate(&x[..self.n], &self.lambda_at(x))?;
+        bf.reborder_from_last()
+    }
+
+    /// Set the borders explicitly (v for the primal solve, w for the dual).
+    pub fn set_borders(&self, v: &[f64], w: &[f64]) -> Result<(), SolveStatus> {
+        self.functional.borrow_mut().set_borders(v, w)
+    }
+
+    /// Re-border at each recorded point (on by default). Off holds g fixed,
+    /// which tests use when they need g to be one function, not a family.
+    pub fn set_auto_reborder(&self, on: bool) {
+        self.auto_reborder.set(on);
+    }
+
+    /// The functional, for inspection (phi, psi, borders).
+    pub fn functional(&self) -> std::cell::Ref<'_, BorderedFunctional<P>> {
+        self.functional.borrow()
+    }
+}
+
+impl<P: BifurcationProblem> DefiningSystem for FoldCurveSystem<P> {
+    fn system_dim(&self) -> usize {
+        self.n + 2
+    }
+
+    fn active_parameter_index(&self) -> usize {
+        self.n
+    }
+
+    fn residual(&self, x: &[f64], g: &mut [f64]) {
+        let (u, lambda) = (&x[..self.n], self.lambda_at(x));
+        let mut bf = self.functional.borrow_mut();
+        bf.problem().residual(u, &lambda, &mut g[..self.n]);
+        // A failed bordered solve is not a zero residual: something large and
+        // finite makes the corrector reject the step and the engine cut it.
+        g[self.n] = bf.evaluate(u, &lambda).unwrap_or(1e30);
+    }
+
+    fn jacobian(&self, x: &[f64], dg: &mut Matrix) {
+        let n = self.n;
+        let (u, lambda) = (&x[..n], self.lambda_at(x));
+        let mut bf = self.functional.borrow_mut();
+        dg.resize_zeroed(n + 1, n + 2);
+
+        // Rows 0..n: the equilibrium condition [F_u | dF/dp | dF/dq].
+        let mut a = Matrix::zeros(n, n);
+        bf.problem().jacobian(u, &lambda, &mut a);
+        for j in 0..n {
+            for i in 0..n {
+                dg[(i, j)] = a[(i, j)];
+            }
+        }
+        let mut col = vec![0.0; n];
+        for (k, param) in [(n, self.p), (n + 1, self.q)] {
+            bf.problem().parameter_derivative(u, &lambda, param, &mut col);
+            for i in 0..n {
+                dg[(i, k)] = col[i];
+            }
+        }
+
+        // Row n: the fold condition [g_u | g_p | g_q]; zero if it fails.
+        if let Ok(gu) = bf.gradient_u(u, &lambda) {
+            for j in 0..n {
+                dg[(n, j)] = gu[j];
+            }
+            if let Ok(gl) = bf.gradient_lambda(u, &lambda) {
+                dg[(n, n)] = gl[self.p];
+                dg[(n, n + 1)] = gl[self.q];
+            }
+        }
+    }
+
+    fn test_function_count(&self) -> usize {
+        0
+    }
+
+    fn test_functions(&self, _x: &[f64], _tau: &[f64], _psi: &mut [f64]) {}
+
+    fn test_function_kind(&self, _i: usize) -> BifurcationKind {
+        BifurcationKind::None
+    }
+
+    fn process_singularity(&self, i: usize, _x: &[f64], _tau: &[f64]) -> Result<BifurcationInfo, String> {
+        Err(format!("fold curve: unknown test function {i}"))
+    }
+
+    fn decode(&self, x: &[f64]) -> CurvePoint {
+        let mut p = CurvePoint { u: x[..self.n].to_vec(), lambda: self.lambda_at(x), ..Default::default() };
+        let mut a = Matrix::zeros(self.n, self.n);
+        self.functional.borrow().problem().jacobian(&p.u, &p.lambda, &mut a);
+        if let Ok(values) = eigenvalues(&a) {
+            // With a tolerance: the critical eigenvalue sits ON the axis by
+            // construction, and counting it against zero makes round-off
+            // flicker into the unstable dimension. The count is of the
+            // directions unstable BESIDES the critical one.
+            p.unstable_dim = unstable_dimension(&values, self.eigenvalue_zero_tol.sqrt());
+            p.eigenvalues = values;
+        }
+        p
+    }
+
+    fn point_accepted(&self, x: &[f64]) {
+        if self.auto_reborder.get() {
+            let mut bf = self.functional.borrow_mut();
+            if bf.evaluate(&x[..self.n], &self.lambda_at(x)).is_ok() {
+                let _ = bf.reborder_from_last();
+            }
+        }
     }
 }

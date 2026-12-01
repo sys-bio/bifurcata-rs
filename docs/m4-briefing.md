@@ -165,6 +165,10 @@ variable), `TBautinNF`, `TTwoOscillators` (HH).
    called by the engine after each accepted point and never during
    correction or bisection, instead of `RefCell` inside `decode`. Check that
    bisection trials and `refine_and_locate` do not call it.
+   **Done (step 2) as `point_accepted(&self, x)`**: evaluating g mutates the
+   functional even from `residual(&self)`, so the curve needs a `RefCell`
+   anyway, and `&self` lets the hook forward through `&T`. Called from
+   `record_point`, after decode, before detection.
 3. **Hopf curve formulation**: follow Delphi (bialternate, n+2), not the
    spec's kappa form. Deviation from the spec, documented in Delphi.
 4. **MatCont section 8.1.5 values**: Delphi has no codim-2 MatCont checks;

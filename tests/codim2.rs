@@ -14,8 +14,10 @@
 //! * The Brusselator, kept for the opposite reason: its g is identically 1
 //!   with borders e_0, so its gradient proves nothing, and the test says so.
 
-use bifurcata::codim2::BorderedFunctional;
+use bifurcata::codim2::{BorderedFunctional, FoldCurveSystem};
+use bifurcata::continuation::{ContinuationEngine, ContinuationOptions, DefiningSystem};
 use bifurcata::matrix::{Matrix, norm_inf};
+use bifurcata::types::Branch;
 use bifurcata::problem::BifurcationProblem;
 use bifurcata::test_problems::{Brusselator, GoodwinProblem};
 
@@ -70,6 +72,28 @@ impl BifurcationProblem for Coupled2 {
             2,
             &[lambda[0] * u[1] - 2.0 * u[0] + 3.0 * u[1], lambda[0] * u[0] + 3.0 * u[0], lambda[1], -1.0 + 4.0 * u[1]],
         );
+    }
+}
+
+/// The cusp normal form with a slaved second variable, dv/dt = -v. The fold
+/// curve is the same cusp, but n = 2 exercises the block copy of F_u into DG,
+/// the n-fold B contraction in g_u and the transpose behind psi; at n = 1 all
+/// three are scalars and a mistake in any of them can hide.
+struct CuspPlusSlave;
+
+impl BifurcationProblem for CuspPlusSlave {
+    fn state_dim(&self) -> usize {
+        2
+    }
+    fn parameter_count(&self) -> usize {
+        2
+    }
+    fn residual(&self, u: &[f64], lambda: &[f64], r: &mut [f64]) {
+        r[0] = lambda[0] + lambda[1] * u[0] - u[0] * u[0] * u[0];
+        r[1] = -u[1];
+    }
+    fn jacobian(&self, u: &[f64], lambda: &[f64], j: &mut Matrix) {
+        *j = Matrix::from_row_major(2, 2, &[lambda[1] - 3.0 * u[0] * u[0], 0.0, 0.0, -1.0]);
     }
 }
 
@@ -175,4 +199,175 @@ fn bad_borders_are_reported() {
     bf.set_borders(&[0.0], &[0.0]).unwrap();
     let e = bf.evaluate(&[0.5], &[0.0, 1.0]).expect_err("a zero border makes the bordered matrix singular and the failure is reported");
     assert!(e.detail.contains("border"), "the message points at the borders rather than at the model: {}", e.detail);
+}
+
+// ---- Codim-2: continuing a fold curve ----
+//
+// The cusp normal form has its fold curve in closed form: F = 0 and
+// F_u = l2 - 3u^2 = 0 give u = +/- sqrt(l2/3) and l1 = -2u^3, so
+//
+//     l1 = -2 (l2/3)^(3/2) on u = +sqrt(l2/3),   l1 = +2 (l2/3)^(3/2) on u < 0,
+//
+// meeting at the origin. Every accepted point must land on it: an external
+// check that nothing in the library knows.
+
+/// The defining system's Jacobian against central differences of its own
+/// residual. The curve tests do NOT cover it: Newton converges with a wrong
+/// Jacobian, only more slowly (Delphi zeroed the fold row's parameter columns
+/// and every curve check still passed; only the point count moved, 33 to 49).
+fn check_defining_jacobian(sys: &dyn DefiningSystem, x: &[f64], what: &str, tol: f64) {
+    let n = sys.system_dim();
+    let mut dg = Matrix::zeros(n - 1, n);
+    sys.jacobian(x, &mut dg);
+    let (mut worst, mut at) = (0.0, (0, 0));
+    for col in 0..n {
+        let h = 1e-6 * x[col].abs().max(1.0);
+        let (mut xp, mut xm) = (x.to_vec(), x.to_vec());
+        xp[col] += h;
+        xm[col] -= h;
+        let (mut rp, mut rm) = (vec![0.0; n - 1], vec![0.0; n - 1]);
+        sys.residual(&xp, &mut rp);
+        sys.residual(&xm, &mut rm);
+        for row in 0..n - 1 {
+            let d = (dg[(row, col)] - (rp[row] - rm[row]) / (2.0 * h)).abs();
+            if d > worst {
+                worst = d;
+                at = (row, col);
+            }
+        }
+    }
+    assert!(
+        worst < tol,
+        "{what}: the defining-system Jacobian matches central differences of its residual (worst |diff| = {worst:.3e} at row {}, column {}; tol {tol:e})",
+        at.0,
+        at.1
+    );
+}
+
+fn cusp_options() -> ContinuationOptions {
+    ContinuationOptions { parameter_min: 0.05, parameter_max: 3.0, max_points: 400, ..ContinuationOptions::default() }
+}
+
+/// Trace a fold curve of a cusp-type problem from (u0, l2 = 1) with x =
+/// (u, l2, l1): parameter p = 1 (l2) primary, q = 0 (l1).
+fn trace_cusp<P: BifurcationProblem>(problem: P, u0: &[f64], direction: i32, check_jacobian: bool, what: &str) -> Branch {
+    let opts = cusp_options();
+    let sys = FoldCurveSystem::new(problem, &[0.0, 1.0], 1, 0, &opts).unwrap();
+    let x0 = sys.pack(u0, 1.0, -2.0 * u0[0].powi(3));
+    sys.seed_borders(&x0).unwrap_or_else(|e| panic!("{what}: borders seeded from the null vector at the start ({e})"));
+    if check_jacobian {
+        check_defining_jacobian(&sys, &x0, what, 1e-6);
+    }
+    let mut engine = ContinuationEngine::new(sys, opts);
+    engine.initialise(&x0, direction).unwrap_or_else(|e| panic!("{what}: the starting point corrects onto the curve ({e})"));
+    engine.run();
+    engine.into_branch()
+}
+
+/// Worst deviations from the closed form on the half of sign `half`:
+/// (|u - u*| and any slaved variable, |l1 - l1*|), skipping l2 < 0.
+fn worst_against_cusp(branch: &Branch, half: f64) -> (f64, f64) {
+    let (mut wu, mut wl) = (0.0f64, 0.0f64);
+    for p in &branch.points {
+        let (l1, l2) = (p.lambda[0], p.lambda[1]);
+        if l2 < 0.0 {
+            continue;
+        }
+        let u_star = half * (l2 / 3.0).sqrt();
+        wu = wu.max((p.u[0] - u_star).abs());
+        for v in &p.u[1..] {
+            wu = wu.max(v.abs());
+        }
+        wl = wl.max((l1 + 2.0 * u_star.powi(3)).abs());
+    }
+    (wu, wl)
+}
+
+fn span_l2(branch: &Branch) -> (f64, f64) {
+    branch.points.iter().map(|p| p.lambda[1]).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)))
+}
+
+#[test]
+fn fold_curve_of_the_cusp_against_its_closed_form() {
+    let branch = trace_cusp(CuspNF, &[(1.0f64 / 3.0).sqrt()], 1, true, "fold curve at the start");
+    assert!(branch.points.len() > 20, "fold curve: the curve was traced ({} points)", branch.points.len());
+    let (lo, hi) = span_l2(&branch);
+    assert!(hi - lo > 1.0, "fold curve: it covered a real span of l2 ({lo:.4} to {hi:.4}), so the check is not about one point");
+    let (wu, wl) = worst_against_cusp(&branch, 1.0);
+    assert!(wu < 1e-8, "fold curve: u = sqrt(l2/3) at every point (worst |diff| = {wu:.3e})");
+    assert!(wl < 1e-8, "fold curve: l1 = -2 (l2/3)^(3/2) at every point (worst |diff| = {wl:.3e})");
+}
+
+#[test]
+fn fold_curve_from_the_other_side_finds_the_other_half() {
+    // If the sign of the null vector or of g leaked into the answer, both
+    // starts would converge onto the same half.
+    let branch = trace_cusp(CuspNF, &[-(1.0f64 / 3.0).sqrt()], 1, false, "fold curve (lower half)");
+    assert!(branch.points.len() > 20, "fold curve (lower half): traced ({} points)", branch.points.len());
+    let (_, wl) = worst_against_cusp(&branch, -1.0);
+    assert!(wl < 1e-8, "fold curve: the u < 0 start traces the OTHER half, l1 = +2 (l2/3)^(3/2) (worst |diff| = {wl:.3e})");
+}
+
+#[test]
+fn fold_curve_toward_the_cusp() {
+    // The demanding direction: as l2 -> 0 the two fold branches merge and the
+    // curve's own tangent turns.
+    let branch = trace_cusp(CuspNF, &[(1.0f64 / 3.0).sqrt()], -1, false, "toward the cusp");
+    let (lo, _) = span_l2(&branch);
+    assert!(lo < 0.2, "toward the cusp: it got close to l2 = 0 (reached {lo:.4}), where the two fold branches merge");
+    let (_, wl) = worst_against_cusp(&branch, 1.0);
+    assert!(wl < 1e-8, "toward the cusp: still on l1 = -2 (l2/3)^(3/2) (worst |diff| = {wl:.3e})");
+}
+
+#[test]
+fn fold_curve_in_two_variables() {
+    let branch = trace_cusp(CuspPlusSlave, &[(1.0f64 / 3.0).sqrt(), 0.0], 1, true, "cusp in 2 variables");
+    let (_, hi) = span_l2(&branch);
+    assert!(hi > 2.0, "cusp in 2 variables: traced out to l2 = {hi:.4}");
+    let (wu, wl) = worst_against_cusp(&branch, 1.0);
+    assert!(wu < 1e-8, "cusp in 2 variables: u = sqrt(l2/3) and v = 0 throughout (worst |diff| = {wu:.3e})");
+    assert!(wl < 1e-8, "cusp in 2 variables: l1 matches the closed form (worst |diff| = {wl:.3e}), so the n>1 indexing in DG and the n-fold B contraction are right");
+}
+
+#[test]
+fn fold_curve_jacobian_on_a_non_symmetric_problem() {
+    // Not in Delphi's suite. Every cusp problem above has a symmetric F_u
+    // (1x1, or diagonal), so a transposed F_u block in DG passed all of them;
+    // found by mutation. Coupled2's Jacobian is neither symmetric nor
+    // diagonal. The point need not be on a fold: the identity holds anywhere.
+    let sys = FoldCurveSystem::new(Coupled2, &[0.3, 1.5], 0, 1, &ContinuationOptions::default()).unwrap();
+    let x = sys.pack(&[0.7, -0.4], 0.3, 1.5);
+    sys.seed_borders(&x).unwrap();
+    check_defining_jacobian(&sys, &x, "Coupled2 fold system", 1e-6);
+    // And with the parameters the other way round, x = (u, l2, l1).
+    let sys = FoldCurveSystem::new(Coupled2, &[0.3, 1.5], 1, 0, &ContinuationOptions::default()).unwrap();
+    let x = sys.pack(&[-1.1, 0.9], 0.6, -0.2);
+    sys.seed_borders(&x).unwrap();
+    check_defining_jacobian(&sys, &x, "Coupled2 fold system, parameters swapped", 1e-6);
+}
+
+#[test]
+fn fold_curve_reborders_at_each_point() {
+    // Not in Delphi's suite: the hook itself. From deliberately skewed
+    // borders (0.8, 0.6), re-bordering brings v back to the null direction
+    // (1, 0) of CuspPlusSlave; with it off, v stays put.
+    let opts = cusp_options();
+    let u_star = (1.0f64 / 3.0).sqrt();
+    for on in [true, false] {
+        let sys = FoldCurveSystem::new(CuspPlusSlave, &[0.0, 1.0], 1, 0, &opts).unwrap();
+        let x0 = sys.pack(&[u_star, 0.0], 1.0, -2.0 * u_star.powi(3));
+        sys.set_borders(&[0.8, 0.6], &[0.8, 0.6]).unwrap();
+        sys.set_auto_reborder(on);
+        let mut engine = ContinuationEngine::new(&sys, opts.clone());
+        engine.initialise(&x0, 1).unwrap();
+        for _ in 0..5 {
+            engine.step();
+        }
+        let v = sys.functional().border_v().to_vec();
+        if on {
+            assert!((v[0] - 1.0).abs() < 1e-9 && v[1].abs() < 1e-9, "re-bordering on: v follows the null vector (1, 0): {v:?}");
+        } else {
+            assert!(v == [0.8, 0.6], "re-bordering off: v stays where it was put: {v:?}");
+        }
+    }
 }
