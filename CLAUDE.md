@@ -81,8 +81,11 @@ no callback-only access) so they cross that boundary easily.
 - `tests/` — one file per ported Delphi suite (`stage0`, `newton`,
   `continuation`, `bialternate`, `scale`, `serialise`, `derivatives`,
   `normal_forms`, `branch_switch`, `codim2`), `test_problems`,
-  `baselines` (Delphi baselines, read in place; skip if absent), and the
-  closed-form `pp2` and `lab2` (feature `antimony`).
+  `baselines` (Delphi baselines, read in place; skip if absent), the
+  closed-form `pp2` and `lab2` (feature `antimony`), and `matcont`: the
+  MatCont manual's catalytic oscillator (August 2019 manual, sections 8.1.5
+  and 8.2.5, pp. 70-77), hand-coded, against its printed H/LP/CP/BT/GH
+  points.
 
 ## Conventions
 
@@ -172,6 +175,18 @@ no callback-only access) so they cross that boundary easily.
   start is refused (`starting_a_fold_curve_seeds_its_borders`). The Hopf
   curve already seeded this way in Delphi. A deviation; g's scaling at the
   start differs from Delphi's, the curve does not.
+- **Against MatCont's printed catalytic oscillator** (M4 step 8): every
+  codim-2 point (CP, two BT, two GH with their omega^2) to MatCont's six
+  printed decimals; l1 to 1.5e-4 relative (our third derivatives are finite
+  differences). Two differences that are MatCont's, not ours: its fold
+  coefficient `a` has the opposite sign (null vector oriented the other way;
+  Delphi's sign is ours), and its first LP's STATE is 3e-6 off in y. At a
+  fold the state is the poorly determined direction (the parameter varies
+  quadratically along it); ours satisfies the fold system F = 0, g = 0 to
+  1e-8, which the test checks.
+- **`CurveRun` bounds only its first parameter.** The catalytic oscillator's
+  fold curve runs off to k -> infinity while q2 levels out, so it ends only
+  at the point limit. A range for the second parameter is worth adding.
 - **Codim-2 guards no test reaches** (mutation-tested in M4 step 5; each
   removal passes every test): on the Hopf curve, the |l1| <= 1 bound on a
   Bautin (the pole guard always fires first on Lorenz-84; with the old
