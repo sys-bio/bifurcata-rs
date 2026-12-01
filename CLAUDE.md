@@ -139,6 +139,13 @@ no callback-only access) so they cross that boundary easily.
   it landed on the trivial branch. Ours stays on the fish-only curve (checked
   against the closed form in `tests/pp2.rs`); the baseline test compares that
   run's first three branches only.
+- **Fold-curve borders are seeded from the null space** (M4 step 6), not
+  bootstrapped from e_0 as Delphi does. Where e_0 is orthogonal to the
+  fold's null vector the bootstrap solve is nearly singular yet returns
+  numbers, and re-bordering on them gives g = 1 at a genuine fold, so the
+  start is refused (`starting_a_fold_curve_seeds_its_borders`). The Hopf
+  curve already seeded this way in Delphi. A deviation; g's scaling at the
+  start differs from Delphi's, the curve does not.
 - **Codim-2 guards no test reaches** (mutation-tested in M4 step 5; each
   removal passes every test): on the Hopf curve, the |l1| <= 1 bound on a
   Bautin (the pole guard always fires first on Lorenz-84), "a Bautin only

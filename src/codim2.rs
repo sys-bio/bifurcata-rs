@@ -252,6 +252,20 @@ impl<P: BifurcationProblem> BorderedFunctional<P> {
         Ok(gl)
     }
 
+    /// Borders from the SVD null vectors of F_u: v the right one, w the left
+    /// one, so the bordered matrix is nonsingular by construction at a fold.
+    /// A bootstrap solve with the default e_0 borders is NOT a substitute:
+    /// where e_0 is orthogonal to the null vector the solve is nearly
+    /// singular yet still returns numbers, and re-bordering on them gives
+    /// g = 1 at a genuine fold (found in M4: Delphi bootstraps the fold).
+    pub fn seed_from_null_space(&mut self, u: &[f64], lambda: &[f64]) -> Result<(), SolveStatus> {
+        let mut a = Matrix::zeros(self.n, self.n);
+        self.problem.jacobian(u, lambda, &mut a);
+        let (right, _) = null_vector(&a)?;
+        let (left, _) = null_vector(&a.transpose())?;
+        self.set_borders_from_null_vectors(&right, &left)
+    }
+
     /// Re-border on phi and psi from the last successful evaluation.
     pub fn reborder_from_last(&mut self) -> Result<(), SolveStatus> {
         if !self.have_last {
@@ -437,12 +451,18 @@ impl<P: BifurcationProblem> FoldCurveSystem<P> {
         self.frame.lambda_at(x)
     }
 
-    /// Set the borders from the vectors of a bordered solve at x. Call before
-    /// starting a curve: the default borders e_0 are poor whenever the null
-    /// direction is nearly orthogonal to the first coordinate.
+    /// Set the borders for a start at x: from the null space of F_u, falling
+    /// back to a bootstrap solve (re-bordering on its phi and psi) when that
+    /// gives no usable system. Call before starting a curve: the default
+    /// borders e_0 fail whenever the null direction is orthogonal to the
+    /// first coordinate, and so does a bootstrap from them.
     pub fn seed_borders(&self, x: &[f64]) -> Result<(), SolveStatus> {
+        let (u, lambda) = (&x[..self.frame.n], self.lambda_at(x));
         let mut bf = self.functional.borrow_mut();
-        bf.evaluate(&x[..self.frame.n], &self.lambda_at(x))?;
+        if bf.seed_from_null_space(u, &lambda).is_ok() && bf.evaluate(u, &lambda).is_ok() {
+            return Ok(());
+        }
+        bf.evaluate(u, &lambda)?;
         bf.reborder_from_last()
     }
 
@@ -1204,4 +1224,87 @@ impl<P: BifurcationProblem> DefiningSystem for HopfCurveSystem<P> {
             }
         }
     }
+}
+
+// ---- Switching at a codimension-2 point (section 6.6) -----------------------------
+//
+// At a codim-2 point two curves meet; switching means starting the other one.
+// With minimally augmented systems no normal-form predictor is needed, though
+// the specification anticipated one (Kuznetsov section 10.5):
+//
+// * **Zero-Hopf.** The spectrum (0, +/- i omega, ...) satisfies BOTH systems
+//   exactly: F_u is singular (g = 0) and the imaginary pair sums to zero
+//   (h = 0). The fold and Hopf curves genuinely cross, so the located point is
+//   already on the other curve, to the accuracy it was located.
+// * **Bogdanov-Takens.** The double zero again gives g = 0 and h = 0. The
+//   h = 0 locus runs smoothly through the BT: Hopf points on one side,
+//   neutral saddles on the other (the BT test function's pair product tells
+//   which).
+//
+// A predictor WOULD be needed for the homoclinic curve from a BT and the
+// Neimark-Sacker curve from a ZH: periodic-orbit objects, not attempted here.
+//
+// Whatever the kind, the switch is only as good as the located point, so
+// both starts CHECK the point against the target system's residual rather
+// than assume it.
+
+/// Residual bound for accepting a switch: generous, since the corrector need
+/// only reach the curve from here; a point genuinely on it lands many orders
+/// of magnitude below.
+pub const SWITCH_RESIDUAL_TOL: f64 = 1e-4;
+
+/// True for the kinds at which a curve of the other type can be started:
+/// zero-Hopf and Bogdanov-Takens. Not a Bautin, whose only new curve is a
+/// fold of cycles.
+pub fn can_switch_at(kind: BifurcationKind) -> bool {
+    matches!(kind, BifurcationKind::ZeroHopf | BifurcationKind::BogdanovTakens)
+}
+
+fn check_on_curve(sys: &dyn DefiningSystem, x0: &[f64], what: &str) -> Result<f64, SolveStatus> {
+    let mut g = vec![0.0; sys.system_dim() - 1];
+    sys.residual(x0, &mut g);
+    let worst = if g.iter().all(|v| v.is_finite()) { g.iter().fold(0.0f64, |m, v| m.max(v.abs())) } else { f64::INFINITY };
+    if worst < SWITCH_RESIDUAL_TOL {
+        Ok(worst)
+    } else {
+        Err(SolveStatus::fail(
+            SolveCode::InvalidInput,
+            format!("this point does not satisfy the {what}'s defining system (worst residual {worst:.3e}), so there is no {what} through it to switch to"),
+        ))
+    }
+}
+
+/// Start a fold curve at an already-located point (a fold, or a codim-2
+/// point on a fold curve) in parameters `p` (primary) and `q`: build the
+/// system, seed its borders, and check the point satisfies it. Returns the
+/// system and its starting x.
+pub fn start_fold_curve_at<P: BifurcationProblem>(
+    problem: P,
+    point: &CurvePoint,
+    p: usize,
+    q: usize,
+    options: &ContinuationOptions,
+) -> Result<(FoldCurveSystem<P>, Vec<f64>), SolveStatus> {
+    let sys = FoldCurveSystem::new(problem, &point.lambda, p, q, options)?;
+    let x0 = sys.pack(&point.u, point.lambda[p], point.lambda[q]);
+    sys.seed_borders(&x0)
+        .map_err(|e| SolveStatus::fail(e.code, format!("the fold functional could not be bordered at this point: {}", e.detail)))?;
+    check_on_curve(&sys, &x0, "fold curve")?;
+    Ok((sys, x0))
+}
+
+/// The same for a Hopf (or neutral-saddle) curve.
+pub fn start_hopf_curve_at<P: BifurcationProblem>(
+    problem: P,
+    point: &CurvePoint,
+    p: usize,
+    q: usize,
+    options: &ContinuationOptions,
+) -> Result<(HopfCurveSystem<P>, Vec<f64>), SolveStatus> {
+    let sys = HopfCurveSystem::new(problem, &point.lambda, p, q, options)?;
+    let x0 = sys.pack(&point.u, point.lambda[p], point.lambda[q]);
+    sys.seed_borders(&x0)
+        .map_err(|e| SolveStatus::fail(e.code, format!("the bialternate functional could not be bordered at this point: {}", e.detail)))?;
+    check_on_curve(&sys, &x0, "Hopf curve")?;
+    Ok((sys, x0))
 }

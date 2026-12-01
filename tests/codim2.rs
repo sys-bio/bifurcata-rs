@@ -15,10 +15,10 @@
 //!   with borders e_0, so its gradient proves nothing, and the test says so.
 
 use bifurcata::bialternate::bialternate;
-use bifurcata::codim2::{BialternateFunctional, BorderedFunctional, FoldCurveSystem, HopfCurveSystem};
+use bifurcata::codim2::{BialternateFunctional, BorderedFunctional, FoldCurveSystem, HopfCurveSystem, can_switch_at, start_fold_curve_at, start_hopf_curve_at};
 use bifurcata::continuation::{ContinuationEngine, ContinuationOptions, DefiningSystem};
 use bifurcata::matrix::{Matrix, norm_inf};
-use bifurcata::types::{BifurcationKind, Branch};
+use bifurcata::types::{BifurcationKind, Branch, CurvePoint};
 use bifurcata::problem::BifurcationProblem;
 use bifurcata::test_problems::{Brusselator, GoodwinProblem};
 
@@ -1027,4 +1027,154 @@ fn lorenz84_hopf_curve_zero_hopf_is_not_a_bautin() {
         close(g.abs(), 1.68296855, 1e-6, "Lorenz-84 zero-Hopf: |G| as in the Delphi baseline");
         close(omega, 4.52577627, 1e-6, "Lorenz-84 zero-Hopf: omega as in the Delphi baseline");
     }
+}
+
+// ---- Codim-2: switching to the other curve ----
+
+/// Both directions from x0; the points of both branches.
+fn trace_both_ways(sys: &dyn DefiningSystem, x0: &[f64], opts: &ContinuationOptions) -> Vec<CurvePoint> {
+    let mut points = Vec::new();
+    for direction in [1, -1] {
+        let mut engine = ContinuationEngine::new(sys, opts.clone());
+        if engine.initialise(x0, direction).is_ok() {
+            engine.run();
+            points.extend(engine.into_branch().points);
+        }
+    }
+    points
+}
+
+/// The first located bifurcation of `kind` on a fold curve.
+fn located_on_fold_curve<P: BifurcationProblem>(problem: P, lambda0: &[f64], x0_u: &[f64], start: (f64, f64), opts: &ContinuationOptions, kind: BifurcationKind) -> CurvePoint {
+    let branch = run_fold_curve(problem, lambda0, x0_u, start, 1, opts.clone(), "switching source");
+    branch.bifurcations.iter().find(|b| b.kind == kind).unwrap_or_else(|| panic!("switching: a {kind:?} was located on the fold curve")).point.clone()
+}
+
+#[test]
+fn switching_at_a_zero_hopf_from_the_fold_curve() {
+    // ZeroHopfModel's Hopf locus is l2 = 1.5 exactly (the (y, z) block is
+    // decoupled), so the switched curve must hold l2 = 1.5 throughout: a fact
+    // about the model that nothing in the library knows.
+    let opts = ContinuationOptions { parameter_min: 0.5, parameter_max: 2.5, max_points: 600, ..ContinuationOptions::default() };
+    let u_star = (1.0f64 / 3.0).sqrt();
+    let zh = located_on_fold_curve(ZeroHopfModel, &[0.0, 1.0], &[u_star, 0.0, 0.0], (1.0, -2.0 * u_star.powi(3)), &opts, BifurcationKind::ZeroHopf);
+    assert!(can_switch_at(BifurcationKind::ZeroHopf), "switching: a zero-Hopf is a point this revision can switch at");
+
+    // No predictor: the located point already satisfies the Hopf system.
+    let (sys, x0) = start_hopf_curve_at(ZeroHopfModel, &zh, 1, 0, &opts).unwrap_or_else(|e| panic!("switching: start_hopf_curve_at refused - {e}"));
+    let points = trace_both_ways(&sys, &x0, &opts);
+    assert!(points.len() > 20, "switching: the Hopf curve was traced from the zero-Hopf ({} points)", points.len());
+    let worst = points.iter().map(|p| (p.lambda[1] - ZH_C).abs()).fold(0.0, f64::max);
+    assert!(worst < 1e-7, "switching: the Hopf curve holds l2 = {ZH_C} throughout, where this model puts its Hopf locus (worst |diff| = {worst:.3e})");
+}
+
+#[test]
+fn switching_at_a_bogdanov_takens_from_the_fold_curve() {
+    // Through the BT at the origin of the BT normal form runs the h = 0
+    // locus, whose b2 < 0 half is the Hopf curve b1 = 0: a different curve
+    // from the parabola b1 = b2^2/4 it came from.
+    let opts = ContinuationOptions { parameter_min: -1.5, parameter_max: 1.5, max_points: 600, ..ContinuationOptions::default() };
+    let bt = located_on_fold_curve(BogdanovTakensNF, &[0.25, -1.0], &[0.5, 0.0], (-1.0, 0.25), &opts, BifurcationKind::BogdanovTakens);
+    let (sys, x0) = start_hopf_curve_at(BogdanovTakensNF, &bt, 1, 0, &opts).unwrap_or_else(|e| panic!("switching at BT: start_hopf_curve_at refused - {e}"));
+    let points = trace_both_ways(&sys, &x0, &opts);
+    assert!(points.len() > 20, "switching at BT: the h = 0 curve was traced ({} points)", points.len());
+    let on_b1 = points.iter().map(|p| p.lambda[0].abs()).fold(0.0, f64::max);
+    let off_parabola = points.iter().map(|p| (p.lambda[0] - p.lambda[1] * p.lambda[1] / 4.0).abs()).fold(0.0, f64::max);
+    assert!(on_b1 < 1e-7, "switching at BT: it sits on b1 = 0, the Hopf locus of this model (worst |diff| = {on_b1:.3e})");
+    assert!(off_parabola > 0.05, "switching at BT: it genuinely LEFT the fold parabola it came from (greatest departure {off_parabola:.3e})");
+}
+
+#[test]
+fn switching_at_a_zero_hopf_from_the_hopf_curve() {
+    // Not in Delphi's unit suite: the other direction, as the harness's
+    // `curve --switch` does it (baseline `lorenz84_hopf_switch`). From each
+    // zero-Hopf on Lorenz-84's Hopf curve, a fold curve: every point on it
+    // must have a zero eigenvalue (an independent check: the spectrum, not
+    // g), and it must pass through the zero-Hopf it started from.
+    let opts = ContinuationOptions {
+        initial_step: 0.002,
+        min_step: 2e-7,
+        max_step: 0.02,
+        max_points: 4000,
+        parameter_min: 1.0,
+        parameter_max: 2.2,
+        ..ContinuationOptions::default()
+    };
+    let x0 = [1.0538897751650063, -0.003031970987419463, 0.23717769929027657, 1.2789395907463115, 1.0000000009506005];
+    let hopf = HopfCurveSystem::new(Lorenz84, &[2.0, 1.0], 0, 1, &opts).unwrap();
+    hopf.seed_borders(&x0).unwrap();
+    let mut engine = ContinuationEngine::new(&hopf, opts.clone());
+    engine.initialise(&x0, 1).unwrap();
+    engine.run();
+    let zh = engine.into_branch().bifurcations.into_iter().find(|b| b.kind == BifurcationKind::ZeroHopf).expect("Lorenz-84: a zero-Hopf on the Hopf curve");
+
+    let (fold, fx0) = start_fold_curve_at(Lorenz84, &zh.point, 0, 1, &opts).unwrap_or_else(|e| panic!("Lorenz-84: start_fold_curve_at refused - {e}"));
+    let points = trace_both_ways(&fold, &fx0, &opts);
+    assert!(points.len() > 20, "Lorenz-84: the fold curve was traced from the zero-Hopf ({} points)", points.len());
+    let worst = points.iter().map(|p| p.eigenvalues.iter().map(|z| z.modulus()).fold(f64::INFINITY, f64::min)).fold(0.0, f64::max);
+    assert!(worst < 1e-6, "Lorenz-84: every point of the switched curve has a zero eigenvalue (worst smallest |eigenvalue| = {worst:.3e})");
+    let nearest = points.iter().map(|p| (p.lambda[0] - zh.point.lambda[0]).hypot(p.lambda[1] - zh.point.lambda[1])).fold(f64::INFINITY, f64::min);
+    assert!(nearest < 0.03, "Lorenz-84: the fold curve passes through the zero-Hopf it started from (nearest point {nearest:.3e} away in (F, G))");
+}
+
+#[test]
+fn switching_refuses_a_point_off_the_target_curve() {
+    // An ordinary Hopf point of the Brusselator is not on any fold curve:
+    // F_u is nonsingular there, so g is far from zero and the start must be
+    // refused, not begun from somewhere that is not on the curve.
+    let opts = ContinuationOptions::default();
+    let mut hopf = CurvePoint { u: Brusselator::equilibrium(1.0, 2.0).to_vec(), lambda: vec![1.0, 2.0], ..Default::default() };
+    let e = start_fold_curve_at(Brusselator, &hopf, 0, 1, &opts).err().expect("a Hopf point that is not a fold is refused");
+    assert!(e.detail.contains("does not satisfy"), "and the reason says why: {}", e.detail);
+    // Nor is a point off the equilibrium manifold accepted as a Hopf start.
+    hopf.u[0] += 0.01;
+    assert!(start_hopf_curve_at(Brusselator, &hopf, 0, 1, &opts).is_err(), "a point off the equilibrium is refused");
+    assert!(!can_switch_at(BifurcationKind::Bautin) && !can_switch_at(BifurcationKind::Cusp), "a Bautin or cusp offers no curve of the other type here");
+}
+
+/// The cusp with its slaved variable FIRST: u = (v, x). The fold's null
+/// vector is e_1, orthogonal to the default border e_0, so the bordered
+/// matrix is singular until the borders are seeded.
+struct SlaveFirstCusp;
+
+impl BifurcationProblem for SlaveFirstCusp {
+    fn state_dim(&self) -> usize {
+        2
+    }
+    fn parameter_count(&self) -> usize {
+        2
+    }
+    fn residual(&self, u: &[f64], lambda: &[f64], r: &mut [f64]) {
+        r[0] = -u[0];
+        r[1] = lambda[0] + lambda[1] * u[1] - u[1] * u[1] * u[1];
+    }
+    fn jacobian(&self, u: &[f64], lambda: &[f64], j: &mut Matrix) {
+        *j = Matrix::from_row_major(2, 2, &[-1.0, 0.0, 0.0, lambda[1] - 3.0 * u[1] * u[1]]);
+    }
+}
+
+#[test]
+fn starting_a_fold_curve_seeds_its_borders() {
+    // Not in Delphi's suite (found by mutation: a start that skipped seeding
+    // passed everything, the default border e_0 serving on every other fold
+    // here). Starting at a fold whose null vector is orthogonal to e_0 only
+    // works if the start seeds the borders.
+    let opts = ContinuationOptions { parameter_min: 0.05, parameter_max: 3.0, max_points: 400, ..ContinuationOptions::default() };
+    let x = (1.0f64 / 3.0).sqrt();
+    let fold = CurvePoint { u: vec![0.0, x], lambda: vec![-2.0 * x.powi(3), 1.0], ..Default::default() };
+    let (sys, x0) = start_fold_curve_at(SlaveFirstCusp, &fold, 1, 0, &opts).unwrap_or_else(|e| panic!("slave first: the fold curve starts - {e}"));
+    let points = trace_both_ways(&sys, &x0, &opts);
+    let worst = points.iter().filter(|p| p.lambda[1] >= 0.0).map(|p| (p.lambda[0] + 2.0 * (p.lambda[1] / 3.0).powf(1.5)).abs()).fold(0.0, f64::max);
+    assert!(points.len() > 20 && worst < 1e-8, "slave first: the cusp's fold curve l1 = -2 (l2/3)^(3/2) along {} points (worst |diff| = {worst:.3e})", points.len());
+
+    // The seed is F_u's right and left null vectors: A v = 0, A^T w = 0. At
+    // the BT normal form's fold x = 0.5, A = [[0, 1], [0, 0.5]] is not
+    // symmetric (right (1, 0), left ~ (-0.5, 1)), so taking one for the
+    // other shows (found by mutation).
+    let sys = FoldCurveSystem::new(BogdanovTakensNF, &[0.25, -1.0], 1, 0, &opts).unwrap();
+    sys.seed_borders(&sys.pack(&[0.5, 0.0], -1.0, 0.25)).unwrap();
+    let a = Matrix::from_row_major(2, 2, &[0.0, 1.0, 0.0, 0.5]);
+    let (v, w) = (sys.functional().border_v().to_vec(), sys.functional().border_w().to_vec());
+    assert!(norm_inf(&a.mul_vec(&v)) < 1e-12, "fold seed: A v = 0 for the border v = {v:?}");
+    assert!(norm_inf(&a.mul_transpose_vec(&w)) < 1e-12, "fold seed: A^T w = 0 for the border w = {w:?}");
 }
