@@ -18,7 +18,7 @@
 
 use std::cell::Cell;
 
-use crate::linalg::{Lu, null_vector};
+use crate::linalg::{Lu, null_vector, svd_full};
 use crate::matrix::{Matrix, dot, norm2, norm_inf};
 use crate::newton::{NewtonOptions, NewtonSolver, NonlinearSystem};
 use crate::types::*;
@@ -208,6 +208,12 @@ impl NonlinearSystem for PalcSystem<'_> {
 /// `[DG(x); borderᵀ]`, N × N. The bordering row keeps it nonsingular at a
 /// fold — the whole reason pseudo-arclength is used rather than natural
 /// parameter continuation (§5.1).
+/// Below this reciprocal condition of [DG; tau^T], check for a branch point.
+const BRANCH_POINT_RCOND: f64 = 1e-4;
+/// DG's second-smallest singular value below this fraction of its largest:
+/// a two-dimensional null space, so a branch point.
+const BRANCH_POINT_SIGMA: f64 = 1e-4;
+
 fn bordered_jacobian(system: &dyn DefiningSystem, x: &[f64], border: &[f64]) -> Matrix {
     let n = system.system_dim();
     let mut dg = Matrix::zeros(n - 1, n);
@@ -422,14 +428,57 @@ impl<S: DefiningSystem> ContinuationEngine<S> {
     /// travel, which prevents the reversal that plagues naive implementations
     /// at folds (§5.1).
     fn compute_tangent(&self, x: &[f64], tau_ref: &[f64]) -> Result<Vec<f64>, SolveStatus> {
-        let lu = Lu::new(&bordered_jacobian(self.sys(), x, tau_ref))?;
+        let m = bordered_jacobian(self.sys(), x, tau_ref);
+        let lu = Lu::new(&m)?;
         let mut e = vec![0.0; self.n];
         e[self.n - 1] = 1.0;
         let mut tau = lu.solve(&e)?;
         if normalise(&mut tau) == 0.0 {
             return Err(SolveStatus::fail(SolveCode::SingularJacobian, "the tangent computation produced a zero vector"));
         }
+        // Near a branch point the solve's tangent can swing towards the
+        // crossing branch. Step in only when BOTH signs are there: the solve
+        // is ill-conditioned with a sharp turn, AND DG has a two-dimensional
+        // near-null space. Badly scaled models are routinely ill-conditioned
+        // but turn by a degree or less per step (Morris-Lecar, Tyson 2001);
+        // at PP2's crossing the turn was 29.6 degrees, just inside the 30
+        // degree acceptance limit, and 48 degrees.
+        let turn = dot(&tau, tau_ref).clamp(-1.0, 1.0).acos().to_degrees();
+        if lu.reciprocal_condition() < BRANCH_POINT_RCOND
+            && turn > self.options.max_tangent_angle_deg / 3.0
+            && let Some(through) = self.tangent_through_branch_point(&m, tau_ref)
+        {
+            return Ok(through);
+        }
         Ok(tau)
+    }
+
+    /// At (or within rounding of) a simple branch point DG has a TWO-
+    /// dimensional null space, the bordered matrix [DG; tau_ref^T] is
+    /// singular, and the solve's tangent is whatever rounding makes it -
+    /// often the crossing branch's. Tangent continuity is the remedy: the
+    /// previous tangent projected onto that null space, so the curve goes
+    /// straight through on the branch it was on. Applied only when DG's
+    /// second-smallest singular value is genuinely tiny against its largest,
+    /// so a fold (one-dimensional null space) or a merely badly scaled
+    /// problem is left to the ordinary solve.
+    ///
+    /// Found in M4: a child branch started `initial_step` from its branch
+    /// point and stepping back by `initial_step` lands ON the point, and
+    /// PP2's fish-only branch then left along the trivial one - the jump the
+    /// Delphi baseline `ant_pp2_switch` records.
+    fn tangent_through_branch_point(&self, m: &Matrix, tau_ref: &[f64]) -> Option<Vec<f64>> {
+        let n = self.n;
+        let dg = Matrix::from_fn(n - 1, n, |i, j| m[(i, j)]);
+        let (_, s, vt) = svd_full(&dg).ok()?;
+        if s.len() < n - 1 || n < 2 || s[n - 2] > BRANCH_POINT_SIGMA * s[0] {
+            return None;
+        }
+        // Rows n-2 and n-1 of V^T span the near-null space.
+        let (a, b) = (vt.row(n - 2), vt.row(n - 1));
+        let (ca, cb) = (dot(&a, tau_ref), dot(&b, tau_ref));
+        let mut tau: Vec<f64> = (0..n).map(|k| ca * a[k] + cb * b[k]).collect();
+        (normalise(&mut tau) > 0.0).then_some(tau)
     }
 
     /// With no previous tangent to border with: the null vector of the

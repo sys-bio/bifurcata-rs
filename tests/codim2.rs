@@ -1178,3 +1178,44 @@ fn starting_a_fold_curve_seeds_its_borders() {
     assert!(norm_inf(&a.mul_vec(&v)) < 1e-12, "fold seed: A v = 0 for the border v = {v:?}");
     assert!(norm_inf(&a.mul_transpose_vec(&w)) < 1e-12, "fold seed: A^T w = 0 for the border w = {w:?}");
 }
+
+// ---- The run, as the harness's `curve` does it ----
+
+#[test]
+fn curve_run_seeds_from_the_equilibrium_branch_and_traces_the_curve() {
+    // CurveRun on the Brusselator: from (A, B) = (1, 1.5), continue in B to
+    // the Hopf at B = 1 + A^2 = 2, then the Hopf curve in (B, A) both ways.
+    // Every point must lie on B = 1 + A^2, and the run carries both
+    // parameters as active (what marks a codim-2 file).
+    use bifurcata::run::{CurveKind, CurveRun, EXIT_BOUND};
+    let options = ContinuationOptions { parameter_min: 1.2, parameter_max: 4.0, max_points: 400, ..ContinuationOptions::default() };
+    let run = CurveRun {
+        problem: &Brusselator,
+        model_name: "brusselator".into(),
+        model_source: "builtin:brusselator".into(),
+        lambda0: vec![1.0, 1.5],
+        active: 1,
+        second: 0,
+        u0: Brusselator::equilibrium(1.0, 1.5).to_vec(),
+        direction: 0,
+        kind: CurveKind::Hopf,
+        switch: false,
+        options,
+    };
+    let seed = run.find_seed().expect("a Hopf point on the equilibrium branch in B");
+    close(seed.point.lambda[1], 2.0, 1e-7, "the seed: the Brusselator's Hopf at B = 1 + A^2 = 2");
+    let result = run.run().expect("the Hopf curve runs");
+    assert_eq!(result.meta.active_parameter_indices, vec![1, 0], "both parameters are active, the first one first");
+    assert_eq!(result.branches.len(), 2, "one branch each way");
+    assert_eq!(result.meta.exit_code, EXIT_BOUND, "both ways end at the bounds on B: {}", result.meta.message);
+    let points: Vec<_> = result.branches.iter().flat_map(|b| &b.points).collect();
+    let worst = points.iter().map(|p| (p.lambda[1] - (1.0 + p.lambda[0] * p.lambda[0])).abs()).fold(0.0, f64::max);
+    let (lo, hi) = points.iter().map(|p| p.lambda[1]).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    assert!(worst < 1e-8, "every point on B = 1 + A^2 (worst |diff| = {worst:.3e})");
+    assert!(lo < 1.25 && hi > 3.95, "traced across the range of B both ways ({lo:.4} to {hi:.4})");
+
+    // And a run that cannot seed says so: no fold on this branch.
+    let fold = CurveRun { kind: CurveKind::Fold, ..run };
+    let e = fold.run().err().expect("no fold on the Brusselator's branch");
+    assert!(e.detail.contains("no Fold was found"), "the failure names what was missing: {}", e.detail);
+}

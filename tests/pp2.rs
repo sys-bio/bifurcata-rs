@@ -119,6 +119,14 @@ fn coexistence_branch() {
 /// sharks = 0, p1 = p2·f(1 − f)/(1 − e^(−p3·f)) — including the one continued
 /// down through the crossing, where the Delphi version jumped onto the
 /// trivial branch instead.
+///
+/// That child starts `initial_step` from p1 = 0.6 and steps back by
+/// `initial_step`, so its first point lands within 1e-6 of the crossing. The
+/// residual is quadratic in the distance there, so Newton's 1e-10 tolerance
+/// places it only to about 1e-6: within 1e-4 of the crossing the check is
+/// 1e-5, elsewhere 1e-7. (Until M4 it passed by luck: the noisier three-point
+/// Jacobian happened to land it elsewhere. The tangent rule at branch points
+/// in `continuation.rs` is what carries it through now.)
 #[test]
 fn switching_at_the_trivial_branch_point_reaches_the_fish_only_branch() {
     let problem = AntimonyProblem::parse(PP2).unwrap();
@@ -139,16 +147,22 @@ fn switching_at_the_trivial_branch_point_reaches_the_fish_only_branch() {
     assert_eq!(run.branches.len(), 4, "two trivial branches, then two children of the branch point");
     for child in &run.branches[2..] {
         assert_eq!(child.parent_id, Some(0), "the children's parent is the branch the BP was found on");
-        let worst = child
-            .points
-            .iter()
-            .map(|p| {
-                let (f, sharks) = (p.u[0], p.u[1]);
-                let on_curve = if f.abs() < 1e-9 { 0.6 } else { 3.0 * f * (1.0 - f) / (1.0 - (-5.0 * f).exp()) };
-                sharks.abs().max((p.lambda[0] - on_curve).abs())
-            })
-            .fold(0.0, f64::max);
+        let off = |p: &bifurcata::types::CurvePoint| {
+            let (f, sharks) = (p.u[0], p.u[1]);
+            let on_curve = if f.abs() < 1e-9 { 0.6 } else { 3.0 * f * (1.0 - f) / (1.0 - (-5.0 * f).exp()) };
+            sharks.abs().max((p.lambda[0] - on_curve).abs())
+        };
+        let near = |p: &bifurcata::types::CurvePoint| (p.lambda[0] - 0.6).abs() < 1e-4;
+        let worst = child.points.iter().filter(|p| !near(p)).map(off).fold(0.0, f64::max);
+        let worst_near = child.points.iter().filter(|p| near(p)).map(off).fold(0.0, f64::max);
         assert!(worst < 1e-7, "branch {}: every point lies on the fish-only curve (worst {worst:.3e})", child.id);
+        assert!(worst_near < 1e-5, "branch {}: and within Newton's reach of it next to the crossing (worst {worst_near:.3e})", child.id);
+        // Through the crossing, not stopped at it: the child continued down
+        // must reach fish < 0, the fish-only curve's other side.
+        let lowest_fish = child.points.iter().map(|p| p.u[0]).fold(f64::INFINITY, f64::min);
+        let highest_fish = child.points.iter().map(|p| p.u[0]).fold(f64::NEG_INFINITY, f64::max);
+        assert!(lowest_fish > 0.0 || lowest_fish < -0.05, "branch {}: a child that crosses p1 = 0.6 carries on along the fish-only curve (fish down to {lowest_fish:.3e})", child.id);
+        assert!(highest_fish > 0.0, "branch {}: it started on the fish > 0 side", child.id);
     }
     let children: Vec<BifurcationInfo> = run.branches[2..].iter().flat_map(|b| b.bifurcations.clone()).collect();
     let bp: Vec<f64> = located(&children, BifurcationKind::BranchPoint);

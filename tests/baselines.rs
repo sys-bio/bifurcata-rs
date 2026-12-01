@@ -195,3 +195,71 @@ fn antimony_models_match_the_delphi_baselines() {
     eprintln!("{}", report.join("\n"));
     assert_eq!(failures, 0, "Antimony baselines that do not match:\n{}", report.join("\n"));
 }
+
+/// The codimension-2 baselines (`bifurcata curve`, Delphi `regen.bat`'s
+/// `:curve` calls): a fold curve of `bistable` in (kdeg, v0), and Lorenz-84's
+/// Hopf curve in (F, G), alone and with `--switch` (the fold curves through
+/// each zero-Hopf as children). Compared like the equilibrium baselines:
+/// kinds, counts and locations to 6 s.f., every 5th point and the last to
+/// 1e-6. They match point for point only because the Antimony adapter's
+/// Jacobian is a five-point stencil (see `antimony.rs`).
+///
+/// And one independent target: `bistable`'s cusp in closed form. With
+/// f(X) = v1 X^2 / (Kh^2 + X^2) (v1 = 1, Kh = 0.5) a cusp needs f'' = 0 as
+/// well as the fold conditions, which gives X = Kh/sqrt(3), kdeg =
+/// 9/(8 sqrt(3) Kh) = 3 sqrt(3)/4 and v0 = 1/8 exactly.
+#[cfg(feature = "antimony")]
+#[test]
+fn codim2_models_match_the_delphi_baselines() {
+    use bifurcata::antimony::AntimonyProblem;
+    use bifurcata::run::{CurveKind, CurveRun};
+    use bifurcata::types::BifurcationKind;
+
+    let Some(dir) = baselines_dir() else { return };
+    let models = dir.parent().unwrap().join("GUIApp").join("Win64").join("Debug").join("models");
+    let mut failures = Vec::new();
+    for (file, kind, switch) in [
+        ("bistable_fold.json", CurveKind::Fold, false),
+        ("lorenz84_hopf.json", CurveKind::Hopf, false),
+        ("lorenz84_hopf_switch.json", CurveKind::Hopf, true),
+    ] {
+        let text = std::fs::read_to_string(dir.join(file)).unwrap();
+        let baseline = load_run(&text).unwrap();
+        let name = baseline.meta.model_name.clone();
+        let problem = AntimonyProblem::parse(&std::fs::read_to_string(models.join(format!("{name}.ant"))).unwrap()).unwrap();
+        let [p, q] = [0, 1].map(|k| {
+            let param = &baseline.meta.active_parameter_names[k];
+            problem.parameter_index(param).unwrap_or_else(|| panic!("{file}: no parameter {param}"))
+        });
+        let lambda0 = problem.parameter_values();
+        let u0 = problem.find_steady_state(&lambda0).unwrap_or_else(|e| panic!("{file}: no steady state: {e}"));
+        let mut options = ContinuationOptions::default();
+        apply_options_json(&text, &mut options).unwrap();
+        let run = CurveRun {
+            problem: &problem,
+            model_name: name.clone(),
+            model_source: format!("{name}.ant"),
+            lambda0,
+            active: p,
+            second: q,
+            u0,
+            direction: baseline.meta.direction,
+            kind,
+            switch,
+            options: options.clone(),
+        }
+        .run()
+        .unwrap_or_else(|e| panic!("{file}: {e}"));
+        if file == "bistable_fold.json" {
+            let cusp = run.branches.iter().flat_map(|b| &b.bifurcations).find(|b| b.kind == BifurcationKind::Cusp).expect("bistable: a cusp");
+            let (kdeg, v0) = (cusp.point.lambda[p], cusp.point.lambda[q]);
+            assert!((kdeg - 0.75 * 3f64.sqrt()).abs() < 1e-8, "bistable: the cusp at kdeg = 3 sqrt(3)/4 (got {kdeg:.12})");
+            assert!((v0 - 0.125).abs() < 1e-8, "bistable: the cusp at v0 = 1/8 (got {v0:.12})");
+        }
+        let ours = load_run(&run_to_json_string(&run.branches, &run.meta, &options, &SerialiseOptions::default())).unwrap();
+        if let Err(why) = compare_runs(&ours, &baseline, &CompareOptions::default()) {
+            failures.push(format!("{file}: {why}\n    ours:     {}\n    baseline: {}", summary(&ours), summary(&baseline)));
+        }
+    }
+    assert!(failures.is_empty(), "codim-2 mismatches against the Delphi baselines:\n{}", failures.join("\n"));
+}

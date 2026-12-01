@@ -57,13 +57,22 @@ no callback-only access) so they cross that boundary easily.
   the first Lyapunov coefficient `l1` (and `l1_matcont()` = l1·ω).
 - `src/branch_switch.rs` — `BranchSwitcher`: the algebraic branching equation
   and the checked first step onto the other branch.
+- `src/codim2.rs` — codimension-2 (M4): `BorderedFunctional` (the fold's g)
+  and `BialternateFunctional` (the Hopf curve's h on 2A (.) I), each with
+  closed-form and finite-difference gradients; `FoldCurveSystem` (CP, BT, ZH)
+  and `HopfCurveSystem` (GH, BT, ZH, HH), sharing a private `CurveFrame`;
+  `start_fold_curve_at` / `start_hopf_curve_at` / `can_switch_at`. The
+  curves re-border through the `DefiningSystem::point_accepted` hook.
 - `src/serialise.rs` — `bifurcata/1` JSON (write, load), settings files, CSV,
   the comparator.
 - `src/run.rs` — an equilibrium run as the harness does it (both directions,
   exit codes; `run_switching` adds the children of each branch point, one
-  level deep); `src/models.rs` — the built-in models;
-  `src/bin/bifurcata.rs` — the console harness (`run [--switch]`, `compare`,
-  `models`), which also refuses a model with a hidden conservation law.
+  level deep); `CurveRun` a codim-2 run (seed from the equilibrium branch in
+  the first parameter, the curve both ways, `switch` for the other kind at
+  ZH/BT); `src/models.rs` — the built-in models;
+  `src/bin/bifurcata.rs` — the console harness (`run [--switch]`,
+  `curve --param2 Q --type fold|hopf [--switch]`, `compare`, `models`),
+  which also refuses a model with a hidden conservation law.
 - `src/runspec.rs` — `RunSpec`, the `[bifurcation]` block a model carries in a
   comment (parameter, range, ds, dsMax, maxSteps, plot); the harness and
   websim's Bifurcation view both apply it.
@@ -71,7 +80,7 @@ no callback-only access) so they cross that boundary easily.
   model crate (git dependency): reduced state, conserved totals as `_CSUM0…`.
 - `tests/` — one file per ported Delphi suite (`stage0`, `newton`,
   `continuation`, `bialternate`, `scale`, `serialise`, `derivatives`,
-  `normal_forms`, `branch_switch`), `test_problems`,
+  `normal_forms`, `branch_switch`, `codim2`), `test_problems`,
   `baselines` (Delphi baselines, read in place; skip if absent), and the
   closed-form `pp2` and `lab2` (feature `antimony`).
 
@@ -138,7 +147,24 @@ no callback-only access) so they cross that boundary easily.
   fish-only branch down through its crossing with the trivial one (p1 = 0.6),
   it landed on the trivial branch. Ours stays on the fish-only curve (checked
   against the closed form in `tests/pp2.rs`); the baseline test compares that
-  run's first three branches only.
+  run's first three branches only. **Until M4 ours stayed by luck.** The child
+  starts `initial_step` from the branch point and steps back by
+  `initial_step`, so it lands within 1e-6 of the crossing; there the bordered
+  tangent solve is ill-conditioned and swung 29.6 degrees towards the trivial
+  branch, just inside the 30-degree acceptance. The engine's
+  `tangent_through_branch_point` now takes the previous tangent projected
+  onto DG's two-dimensional near-null space, but only when the solve is
+  ill-conditioned (rcond < 1e-4) AND turns by more than a third of the angle
+  limit AND DG's second singular value is tiny. All three: badly scaled
+  models (Morris-Lecar, Tyson 2001) are ill-conditioned routinely but turn
+  under a degree, and projecting there moved their baselines.
+- **The Antimony Jacobian is a five-point stencil** (M4), not websim's
+  three-point `reduced_jacobian`. Codim-2 defining functions are built from
+  the Jacobian, so its noise is their noise: with three points Newton could
+  not reach 1e-10 on Lorenz-84's Hopf curve (3 to 10 iterations a step where
+  an exact Jacobian takes 1 or 2) and the curve's points left Delphi's. With
+  five, the codim-2 baselines match point for point, and every equilibrium
+  baseline still does.
 - **Fold-curve borders are seeded from the null space** (M4 step 6), not
   bootstrapped from e_0 as Delphi does. Where e_0 is orthogonal to the
   fold's null vector the bootstrap solve is nearly singular yet returns
@@ -148,7 +174,9 @@ no callback-only access) so they cross that boundary easily.
   start differs from Delphi's, the curve does not.
 - **Codim-2 guards no test reaches** (mutation-tested in M4 step 5; each
   removal passes every test): on the Hopf curve, the |l1| <= 1 bound on a
-  Bautin (the pole guard always fires first on Lorenz-84), "a Bautin only
+  Bautin (the pole guard always fires first on Lorenz-84; with the old
+  three-point Antimony Jacobian the bound did fire once, 3e-3 from a
+  zero-Hopf, so it is not dead code), "a Bautin only
   where the pair is imaginary", ZH's "no imaginary pair" decline (the
   located BT keeps a tiny pair, so the pair-at-zero guard declines it), and
   HH's two-pairs count (the second-pair test only jumps in cases no model

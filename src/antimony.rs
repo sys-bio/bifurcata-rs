@@ -98,10 +98,50 @@ impl BifurcationProblem for AntimonyProblem {
         r.copy_from_slice(&self.model.reduced_rates(0.0, u, totals, &params));
     }
 
+    /// The reduced Jacobian by a FIVE-point stencil on the reduced rates.
+    ///
+    /// websim's `reduced_jacobian` (three-point elasticities, relative error
+    /// about 1e-11) is accurate enough for equilibria but not for codim-2
+    /// curves, whose defining functions (the bordered g and h) are built FROM
+    /// the Jacobian: its noise becomes their noise, and Newton's residual
+    /// tolerance of 1e-10 sits below it. On Lorenz-84's Hopf curve Newton then
+    /// took 3 to 10 iterations a step where an exact Jacobian takes 1 or 2,
+    /// and the step sequence (and so the points) departed from Delphi's. The
+    /// five-point stencil (error ~ h^4, h ~ eps^(1/5)) restores both. Still
+    /// finite differences: never symbolic, which blows up on enzyme rate laws.
+    ///
+    /// The step is relative to each species' typical size (its value, or a
+    /// thousandth of the largest, or 1 for an all-zero state), and a
+    /// non-negative species is not pushed below zero, where rate laws with
+    /// roots or logarithms are undefined: a one-sided five-point formula
+    /// instead (websim's elasticities make the same choices).
     fn jacobian(&self, u: &[f64], lambda: &[f64], j: &mut Matrix) {
         let (params, totals) = self.split(lambda);
-        let jr = self.model.reduced_jacobian(0.0, u, totals, &params);
-        *j = Matrix::from_fn(jr.rows(), jr.cols(), |a, b| jr[(a, b)]);
+        let n = u.len();
+        let rates = |x: &[f64]| self.model.reduced_rates(0.0, x, totals, &params);
+        let scale = u.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        *j = Matrix::zeros(n, n);
+        let mut x = u.to_vec();
+        for c in 0..n {
+            let typical = u[c].abs().max(1e-3 * scale);
+            let h = 1e-3 * if typical > 0.0 { typical } else { 1.0 };
+            let mut at = |t: f64| {
+                x[c] = u[c] + t * h;
+                let r = rates(&x);
+                x[c] = u[c];
+                r
+            };
+            let column: Vec<f64> = if u[c] >= 0.0 && u[c] - 2.0 * h < 0.0 {
+                let f: Vec<Vec<f64>> = (0..5).map(|k| at(k as f64)).collect();
+                (0..n).map(|i| (-25.0 * f[0][i] + 48.0 * f[1][i] - 36.0 * f[2][i] + 16.0 * f[3][i] - 3.0 * f[4][i]) / (12.0 * h)).collect()
+            } else {
+                let (p2, p1, m1, m2) = (at(2.0), at(1.0), at(-1.0), at(-2.0));
+                (0..n).map(|i| (-p2[i] + 8.0 * p1[i] - 8.0 * m1[i] + m2[i]) / (12.0 * h)).collect()
+            };
+            for (i, v) in column.into_iter().enumerate() {
+                j[(i, c)] = v;
+            }
+        }
     }
 
     fn state_name(&self, i: usize) -> String {
