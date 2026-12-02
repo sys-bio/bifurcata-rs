@@ -1067,3 +1067,51 @@ fn a_cusp_of_cycles_on_a_fold_of_cycles_curve() {
     assert!(cusp.normal_form.get("a").is_some(), "the coefficient is reported with it");
     assert_eq!(cusp.classification, bifurcata::types::Classification::Degenerate);
 }
+
+// ---- The library entry point (step 7) ----
+
+#[test]
+fn a_cycle_curve_run_from_a_hopf_point() {
+    // CycleCurveRun's whole route on a closed form: the twisted Bautin form's
+    // equilibrium branch in m1 (the origin, m2 = 1) has a SUBCRITICAL Hopf
+    // point at m1 = 0, so its cycle branch grows back into m1 < 0 and turns at
+    // the fold of cycles m1 = -m2^2/4; that fold, followed in (m1, m2), is the
+    // curve m1 = -m2^2/4 with r^2 = m2/2 everywhere.
+    use bifurcata::run::{CycleCurveRun, CycleRun, CycleSeed};
+    let problem = BautinPlane { b: 0.4 };
+    let cycles = CycleRun {
+        problem: &problem,
+        model_name: "bautin".into(),
+        model_source: "test".into(),
+        lambda0: vec![0.3, 1.0],
+        active: 0,
+        u0: vec![0.0, 0.0],
+        direction: 0,
+        seed: CycleSeed::Hopf,
+        intervals: 20,
+        coll_points: 4,
+        options: ContinuationOptions { parameter_min: -1.0, parameter_max: 1.0, ..ContinuationOptions::default() },
+        cycle_max_points: Some(200),
+    };
+    let options = ContinuationOptions { parameter_min: -2.25, parameter_max: -0.0625, initial_step: 0.05, max_step: 0.2, max_points: 25, ..ContinuationOptions::default() };
+    let run = CycleCurveRun { cycles, second: 1, kind: CycleCurveKind::FoldCycle, direction: 0, options };
+    let seed = run.find_seed().expect("a fold of cycles on the branch");
+    assert_eq!(seed.kind, BifurcationKind::FoldCycle);
+    assert!((seed.point.lambda[0] + 0.25).abs() < 1e-6, "the fold is located at m1 = -1/4 ({})", seed.point.lambda[0]);
+    let result = run.run_from(&seed).unwrap();
+    assert_eq!(result.branches.len(), 2, "both directions");
+    assert_eq!(result.meta.active_parameter_indices, vec![0, 1], "two active parameters, the first bounded");
+    assert_eq!(result.meta.active_parameter_names, vec!["p0".to_owned(), "p1".to_owned()]);
+    for b in &result.branches {
+        assert!(b.points.len() > 10, "{} points", b.points.len());
+        let (wm1, wr, wt) = worst_against_closed_form(0.4, b);
+        assert!(wm1 < 1e-8 && wr < 1e-7 && wt < 1e-6, "on the closed form (m1 {wm1:.3e}, r {wr:.3e}, T {wt:.3e})");
+        assert_eq!(b.state_names, vec!["u0".to_owned(), "u1".to_owned()]);
+    }
+    let (m2_lo, m2_hi) = result.branches.iter().flat_map(|b| b.points.iter()).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.lambda[1]), hi.max(p.lambda[1])));
+    assert!(m2_lo < 0.9 && m2_hi > 1.1, "the two directions run both ways in m2 ({m2_lo:.3}, {m2_hi:.3})");
+    // No period doubling on this branch: said so, not a panic or a curve.
+    let pd = CycleCurveRun { kind: CycleCurveKind::PeriodDoubling, ..run };
+    let err = pd.find_seed().unwrap_err();
+    assert!(err.detail.contains("no PeriodDoubling was found on the cycle branch"), "{}", err.detail);
+}

@@ -88,7 +88,10 @@ sync never breaks its implementation.
   `CycleCurveSystem` (the extended system, x and v interleaved per node so
   condensation applies), `start_cycle_curve` from a bifurcation located on
   a cycle branch: the fold of cycles, the period doubling and the
-  Neimark-Sacker (complex null vector, theta an unknown).
+  Neimark-Sacker (complex null vector, theta an unknown); their
+  codimension-2 points (LPPD, LPNS, PDNS, NSNS, R1-R4, R2 on a PD curve,
+  CPC, GPD); the LPC and PD normal-form coefficients (`fold_cycle_normal_form`
+  b, `period_doubling_normal_form` c, Kuznetsov's conventions).
 - `src/serialise.rs` — `bifurcata/1` JSON (write, load), settings files, CSV,
   the comparator.
 - `src/run.rs` — an equilibrium run as the harness does it (both directions,
@@ -96,11 +99,15 @@ sync never breaks its implementation.
   level deep); `CurveRun` a codim-2 run (seed from the equilibrium branch in
   the first parameter, the curve both ways, `switch` for the other kind at
   ZH/BT); `CycleRun` a cycle branch (from the first Hopf point on the
-  equilibrium branch, or from a trajectory both ways);
+  equilibrium branch, or from a trajectory both ways); `CycleCurveRun` a
+  bifurcation of cycles in two parameters (a `CycleRun`, the first LPC, PD
+  or NS on it, the curve both ways);
   `src/models.rs` — the built-in models;
   `src/bin/bifurcata.rs` — the console harness (`run [--switch]`,
   `curve --param2 Q --type fold|hopf [--switch]`, `cycles [--seed
-  hopf|trajectory[:x,..]] [--intervals n] [--coll-points m]`, `compare`, `models`),
+  hopf|trajectory[:x,..]] [--intervals n] [--coll-points m]`,
+  `curve --param2 Q --type lpc|pd|ns` with the `cycles` options, `compare`,
+  `models`),
   which also refuses a model with a hidden conservation law.
 - `src/runspec.rs` — `RunSpec`, the `[bifurcation]` block a model carries in a
   comment (parameter, range, ds, dsMax, maxSteps, plot); the harness and
@@ -428,6 +435,27 @@ sync never breaks its implementation.
     by `node:wasi`.)
   - Not done: reusing the corrector's factorisation for the tangent (it
     would change every branch's points slightly, baselines included).
+- **`CycleCurveRun` and the two cycle codim-2 baselines** (M7 step 7). The
+  harness's `curve --type lpc|pd|ns` seeds the cycle branch as `cycles`
+  does; `--max-points` bounds that branch, the settings file and the
+  model's block bound the curve, and the Hopf search keeps the model's
+  own limit or the default (a settings file's maxPoints of 60 would
+  otherwise stop the search). Both baselines are compared as CURVES (ours
+  starts at the located point, Delphi's from its last accepted orbit; our
+  two directions joined, since which way "+" runs is a tangent's
+  orientation), and **Delphi's first point is skipped**: it is the
+  starting orbit, not a curve point (Morris-Lecar's period there 135.0896
+  against 135.42 at its own next point), as on the cycle baselines; with
+  it the check read 8.4e-3. Morris-Lecar's 59 points within 4.7e-5 of
+  ours, Rossler's 136 within 2e-10 (and 138 points to the bound, as
+  Delphi). Delphi's independent check done with ours, the curve against
+  an M6 cycle branch with the second parameter pinned: Morris-Lecar at
+  gCa = 4.257057725, curve 90.7812293, branch 90.7812423, Delphi
+  90.7812426; Rossler at a = 0.1656675455, 3.48938105, 3.48938092,
+  3.4893805. Interpolate the curve QUADRATICALLY there: on Morris-Lecar's
+  steep, curved fold curve (dIapp/dgCa ~ -17, points 0.3 apart) a chord is
+  7e-4 out, which first looked like a curve error and survived mesh
+  refinement (it was not the mesh).
 - **`CurveRun` bounds only its first parameter.** The catalytic oscillator's
   fold curve runs off to k -> infinity while q2 levels out, so it ends only
   at the point limit. A range for the second parameter is worth adding.

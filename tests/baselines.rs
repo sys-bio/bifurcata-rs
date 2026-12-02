@@ -463,3 +463,147 @@ fn period_along(ours: &LoadedRun, baseline: &LoadedRun) -> (f64, usize) {
     }
     (worst, checked)
 }
+
+/// The two cycle codim-2 baselines (Delphi `regen.bat`'s `:cyccurveh` and
+/// `:cyccurve`, M7 step 7): Morris-Lecar's fold of cycles in (Iapp, gCa) from
+/// its Hopf point, and Rossler's period doubling in (c, a) from a trajectory.
+/// Our curve starts at the located point and Delphi's from the last accepted
+/// orbit (its Morris-Lecar curve starts 7e-4 away in Iapp), and which way "+"
+/// runs depends on a tangent's orientation, so both of our directions are
+/// joined into one curve and every Delphi point's distance from it is
+/// measured in (first parameter, second parameter, period), each scaled by
+/// the baseline's extent; neither has a codimension-2 point. Then Delphi's
+/// own independent check, done with ours: at one point of the curve, an M6
+/// cycle branch with the second parameter pinned there locates the
+/// bifurcation at the curve's first parameter.
+#[cfg(feature = "antimony")]
+#[test]
+fn cycle_curve_models_match_the_delphi_baselines() {
+    use bifurcata::antimony::AntimonyProblem;
+    use bifurcata::cycle_codim2::CycleCurveKind;
+    use bifurcata::run::{CycleCurveRun, CycleRun, CycleSeed};
+    use bifurcata::runspec::RunSpec;
+
+    let Some(dir) = baselines_dir() else { return };
+    let models = dir.parent().unwrap().join("GUIApp").join("Win64").join("Debug").join("models");
+    let mut report = Vec::new();
+    let mut failures = 0;
+    // (file, kind, seed by trajectory, intervals, cycle branch max points,
+    //  Delphi's cross-check: second parameter value, first parameter there).
+    for (file, kind, trajectory, intervals, cycle_max, check) in [
+        ("ccyc_morris_lecar_lpc.json", CycleCurveKind::FoldCycle, false, 20, 400, (4.257057725, 90.78124264)),
+        ("ccyc_rossler_pd.json", CycleCurveKind::PeriodDoubling, true, 20, 200, (0.1656675455, 3.4893805)),
+    ] {
+        let text = std::fs::read_to_string(dir.join(file)).unwrap();
+        let baseline = load_run(&text).unwrap();
+        let name = baseline.meta.model_name.clone();
+        let source = std::fs::read_to_string(models.join(format!("{name}.ant"))).unwrap();
+        let problem = AntimonyProblem::parse(&source).unwrap();
+        let (p1, p2) = (&baseline.meta.active_parameter_names[0], &baseline.meta.active_parameter_names[1]);
+        let active = problem.parameter_index(p1).unwrap();
+        let second = problem.parameter_index(p2).unwrap();
+        let lambda0 = problem.parameter_values();
+        let u0 = if trajectory { problem.initial_state() } else { problem.find_steady_state(&lambda0).unwrap() };
+        // The curve's options are the baseline's; the cycle branch's search
+        // keeps the model's own limit (the harness's rule).
+        let mut options = ContinuationOptions::default();
+        apply_options_json(&text, &mut options).unwrap();
+        let mut search = options.clone();
+        search.max_points = RunSpec::parse(&source).max_steps.unwrap_or(ContinuationOptions::default().max_points);
+        let cycles = |lambda: Vec<f64>, u: Vec<f64>| CycleRun {
+            problem: &problem,
+            model_name: name.clone(),
+            model_source: format!("{name}.ant"),
+            lambda0: lambda,
+            active,
+            u0: u,
+            direction: 1,
+            seed: if trajectory { CycleSeed::trajectory() } else { CycleSeed::Hopf },
+            intervals,
+            coll_points: 4,
+            options: search.clone(),
+            cycle_max_points: Some(cycle_max),
+        };
+        let run = CycleCurveRun { cycles: cycles(lambda0.clone(), u0.clone()), second, kind, direction: 0, options: options.clone() };
+        let ours = match run.run() {
+            Ok(r) => r,
+            Err(e) => {
+                failures += 1;
+                report.push(format!("{file}: {e}"));
+                continue;
+            }
+        };
+        // Our two directions as one curve, in (p1, p2, period).
+        let mut curve: Vec<[f64; 3]> = ours.branches[1].points.iter().rev().map(|p| [p.lambda[active], p.lambda[second], p.period]).collect();
+        curve.extend(ours.branches[0].points.iter().map(|p| [p.lambda[active], p.lambda[second], p.period]));
+        let base: Vec<[f64; 3]> = baseline.branches[0].points.iter().map(|p| [p.lambda[0], p.lambda[1], p.period]).collect();
+        let extent: Vec<f64> = (0..3)
+            .map(|k| {
+                let (lo, hi) = base.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p[k]), hi.max(p[k])));
+                if hi > lo { hi - lo } else { 1.0 }
+            })
+            .collect();
+        let scaled = |p: &[f64; 3]| [p[0] / extent[0], p[1] / extent[1], p[2] / extent[2]];
+        // Delphi's first point is its starting orbit, not a point of the curve
+        // (Morris-Lecar's period there is 135.0896 against 135.42 at its own
+        // next point), as on the cycle baselines: skipped.
+        let (mut worst, mut checked) = (0.0f64, 0);
+        for b in base.iter().skip(1) {
+            let bq = scaled(b);
+            let best = curve
+                .windows(2)
+                .filter_map(|w| {
+                    let (a, c) = (scaled(&w[0]), scaled(&w[1]));
+                    let d: Vec<f64> = (0..3).map(|k| c[k] - a[k]).collect();
+                    let len2: f64 = d.iter().map(|x| x * x).sum();
+                    if len2 == 0.0 {
+                        return None;
+                    }
+                    let f = (0..3).map(|k| (bq[k] - a[k]) * d[k]).sum::<f64>() / len2;
+                    (0.0..=1.0).contains(&f).then(|| (0..3).map(|k| (a[k] + f * d[k] - bq[k]).powi(2)).sum::<f64>().sqrt())
+                })
+                .fold(f64::INFINITY, f64::min);
+            if best.is_finite() {
+                worst = worst.max(best);
+                checked += 1;
+            }
+        }
+        let ours_codim2: usize = ours.branches.iter().map(|b| b.bifurcations.len()).sum();
+        // Delphi's cross-check: our curve's first parameter at the second
+        // parameter's check value (between the two nearest points of ours),
+        // against an M6 cycle branch with the second parameter pinned there.
+        let (q, delphi_p) = check;
+        // Quadratically, through the three points nearest the crossing: the
+        // curve is steep and curved (Morris-Lecar: dIapp/dgCa ~ -17, points
+        // 0.3 apart in Iapp), and a chord is 7e-4 out there.
+        let at_q = curve.windows(2).position(|w| (w[0][1] - q) * (w[1][1] - q) <= 0.0).map(|k| {
+            let k0 = k.min(curve.len() - 3);
+            let (a, b, c) = (curve[k0], curve[k0 + 1], curve[k0 + 2]);
+            let l = |x: f64, y: f64, z: f64| (q - y) * (q - z) / ((x - y) * (x - z));
+            a[0] * l(a[1], b[1], c[1]) + b[0] * l(b[1], a[1], c[1]) + c[0] * l(c[1], a[1], b[1])
+        });
+        let mut pinned = lambda0.clone();
+        pinned[second] = q;
+        let pinned_u0 = if trajectory { u0.clone() } else { problem.find_steady_state(&pinned).unwrap() };
+        let located = cycles(pinned, pinned_u0).run().ok().and_then(|r| {
+            let wanted = run.seed_kind();
+            r.branches.iter().flat_map(|b| b.bifurcations.iter()).find(|b| b.kind == wanted).map(|b| b.point.lambda[active])
+        });
+        let line = format!(
+            "{file}: {checked} Delphi points within {worst:.2e} of our curve; {ours_codim2} codim-2 points; at {p2} = {q}: ours {:?}, a cycle branch locates {:?}, Delphi's {delphi_p}",
+            at_q, located
+        );
+        let cross_ok = match (at_q, located) {
+            (Some(a), Some(l)) => (a - l).abs() / l.abs() < 1e-6 && (l - delphi_p).abs() / delphi_p.abs() < 1e-6,
+            _ => false,
+        };
+        if checked < base.len() - 2 || worst > 1e-4 || ours_codim2 != 0 || baseline.total_bifurcations() != 0 || !cross_ok {
+            failures += 1;
+            report.push(format!("FAIL {line}"));
+        } else {
+            report.push(format!("ok {line}"));
+        }
+    }
+    eprintln!("{}", report.join("\n"));
+    assert_eq!(failures, 0, "cycle codim-2 baselines that do not match:\n{}", report.join("\n"));
+}

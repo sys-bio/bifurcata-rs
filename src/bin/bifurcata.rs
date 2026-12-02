@@ -7,6 +7,8 @@
 //!               [-o out.json] [--quiet] [--switch]
 //! bifurcata curve <model | file.ant> --param P --param2 Q [--type fold|hopf]
 //!               [--range lo:hi] [...the run options...] [--switch]
+//! bifurcata curve <model | file.ant> --param P --param2 Q --type lpc|pd|ns
+//!               [--range lo:hi] [...the run options...] [...the cycles seeding options...]
 //! bifurcata cycles <model | file.ant> [--param P] [--range lo:hi] [...the run options...]
 //!               [--intervals n] [--coll-points m] [--seed hopf | trajectory[:x,y,...]]
 //!               [--seed-at v] [--seed-settle t] [--seed-search t] [--seed-step h]
@@ -21,6 +23,7 @@
 use std::process::ExitCode;
 
 use bifurcata::continuation::ContinuationOptions;
+use bifurcata::cycle_codim2::CycleCurveKind;
 use bifurcata::derivatives::find_hidden_conservation;
 use bifurcata::models::{BUILTIN_MODELS, builtin_start_point, create_builtin, find_builtin};
 use bifurcata::problem::BifurcationProblem;
@@ -33,6 +36,7 @@ fn usage() -> ExitCode {
         "usage:\n  bifurcata run <model> [--param P] [--range lo:hi] [--direction +|-|both] [--start v1,v2,...]\n                \
          [--settings file] [--max-points n] [--detect|--no-detect] [--no-spectrum] [--format json|csv] [-o file] [--quiet] [--switch]\n  \
          bifurcata curve <model> --param P --param2 Q [--type fold|hopf] [--range lo:hi] [...the run options...] [--switch]\n  \
+         bifurcata curve <model> --param P --param2 Q --type lpc|pd|ns [--range lo:hi] [...the run and cycles options...]\n  \
          bifurcata cycles <model> [--param P] [--range lo:hi] [...the run options...] [--intervals n] [--coll-points m]\n                 \
          [--seed hopf|trajectory[:x,y,...]] [--seed-at v] [--seed-settle t] [--seed-search t] [--seed-step h]\n  \
          bifurcata compare <out.json> <baseline.json> [--tol 1e-6] [--locations-only]\n  bifurcata models"
@@ -445,10 +449,6 @@ fn run_command(args: &[String]) -> ExitCode {
 
 fn curve_command(args: &[String]) -> ExitCode {
     let a = match parse_run_args(args) {
-        Ok(a) if a.cycle_options => {
-            eprintln!("--intervals, --coll-points and the --seed options belong to `cycles`");
-            return usage();
-        }
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}");
@@ -458,11 +458,18 @@ fn curve_command(args: &[String]) -> ExitCode {
     let kind = match a.curve_type.as_deref().unwrap_or("fold").to_ascii_lowercase().as_str() {
         "fold" | "lp" => CurveKind::Fold,
         "hopf" | "h" => CurveKind::Hopf,
+        "lpc" => return cycle_curve_command(a, CycleCurveKind::FoldCycle),
+        "pd" => return cycle_curve_command(a, CycleCurveKind::PeriodDoubling),
+        "ns" => return cycle_curve_command(a, CycleCurveKind::NeimarkSacker),
         t => {
-            eprintln!("--type: \"{t}\" is not a curve this command continues (fold or hopf)");
+            eprintln!("--type: \"{t}\" is not a curve this command continues (fold, hopf, lpc, pd or ns)");
             return usage();
         }
     };
+    if a.cycle_options {
+        eprintln!("--intervals, --coll-points and the --seed options belong to `cycles` and the curves of cycles (--type lpc|pd|ns)");
+        return usage();
+    }
     let p = match prepare(&a) {
         Ok(p) => p,
         Err(code) => return code,
@@ -532,39 +539,9 @@ fn cycles_command(args: &[String]) -> ExitCode {
         Ok(p) => p,
         Err(code) => return code,
     };
-    let mut seed = a.seed.clone();
-    if let CycleSeed::Trajectory { start, .. } = &mut seed {
-        let n = p.model.problem.state_dim();
-        match start {
-            Some(u) if u.len() != n => {
-                eprintln!("--seed trajectory:<values> expects {n} comma-separated values for this model, not {}", u.len());
-                return exit(EXIT_NO_START);
-            }
-            Some(_) => {}
-            // The model's own initial conditions, NOT the steady state: an
-            // integration started at an equilibrium stays there.
-            None => match &p.model.initial {
-                Some(u) => *start = Some(u.clone()),
-                None => {
-                    eprintln!("a built-in model carries no initial condition to integrate from, so the starting point must be given: --seed trajectory:<x,y,...>");
-                    return exit(EXIT_NO_START);
-                }
-            },
-        }
-    }
-    let run = CycleRun {
-        problem: p.model.problem.as_ref(),
-        model_name: p.model.name.clone(),
-        model_source: p.model.source.clone(),
-        lambda0: p.lambda0.clone(),
-        active: p.active,
-        u0: p.u0.clone(),
-        direction: a.direction,
-        seed,
-        intervals: a.intervals,
-        coll_points: a.coll_points,
-        options: p.options.clone(),
-        cycle_max_points: a.max_points,
+    let run = match cycle_run(&a, &p, p.options.clone()) {
+        Ok(r) => r,
+        Err(code) => return code,
     };
     let result = match run.run() {
         Ok(r) => r,
@@ -577,6 +554,101 @@ fn cycles_command(args: &[String]) -> ExitCode {
         p.options.max_points = n;
     }
     emit(&a, &p, &result, None, " cycle branch,")
+}
+
+/// The cycle branch `cycles` runs, and `curve --type lpc|pd|ns` seeds from:
+/// the seed resolved (a trajectory starts from `--seed trajectory:<values>`
+/// or the model's own initial conditions, NOT its steady state: an
+/// integration started at an equilibrium stays there), `options` for the
+/// Hopf search and the branch, `--max-points` for the branch only.
+fn cycle_run<'a>(a: &RunArgs, p: &'a Prepared, options: ContinuationOptions) -> Result<CycleRun<'a>, ExitCode> {
+    let mut seed = a.seed.clone();
+    if let CycleSeed::Trajectory { start, .. } = &mut seed {
+        let n = p.model.problem.state_dim();
+        match start {
+            Some(u) if u.len() != n => {
+                eprintln!("--seed trajectory:<values> expects {n} comma-separated values for this model, not {}", u.len());
+                return Err(exit(EXIT_NO_START));
+            }
+            Some(_) => {}
+            None => match &p.model.initial {
+                Some(u) => *start = Some(u.clone()),
+                None => {
+                    eprintln!("a built-in model carries no initial condition to integrate from, so the starting point must be given: --seed trajectory:<x,y,...>");
+                    return Err(exit(EXIT_NO_START));
+                }
+            },
+        }
+    }
+    Ok(CycleRun {
+        problem: p.model.problem.as_ref(),
+        model_name: p.model.name.clone(),
+        model_source: p.model.source.clone(),
+        lambda0: p.lambda0.clone(),
+        active: p.active,
+        u0: p.u0.clone(),
+        direction: a.direction,
+        seed,
+        intervals: a.intervals,
+        coll_points: a.coll_points,
+        options,
+        cycle_max_points: a.max_points,
+    })
+}
+
+/// `curve --type lpc|pd|ns`: a bifurcation of cycles in two parameters. The
+/// cycle branch is seeded as `cycles` seeds it (`--seed`, `--intervals`,
+/// `--coll-points`; `--max-points` bounds it), and its search for a Hopf
+/// point keeps the model's own limit or the default; the settings file and
+/// the model's block bound the curve (Delphi: Morris-Lecar's
+/// `morris_lecar_lpc.opts.json` sets the curve's maxPoints).
+fn cycle_curve_command(a: RunArgs, kind: CycleCurveKind) -> ExitCode {
+    if a.switch {
+        eprintln!("--switch does not apply to a curve of cycles");
+        return usage();
+    }
+    let p = match prepare(&RunArgs { max_points: None, ..a.clone() }) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    let problem = p.model.problem.as_ref();
+    let Some(param2) = a.param2.clone() else {
+        eprintln!("--param2 is required: a codimension-2 curve needs a second parameter");
+        return usage();
+    };
+    let Some(second) = parameter_index(problem, &param2) else {
+        eprintln!("model \"{}\" has no parameter \"{param2}\" (--param2; names are case-sensitive)", p.model.name);
+        return exit(EXIT_MODEL_LOAD);
+    };
+    if second == p.active {
+        eprintln!("--param and --param2 must differ: a codimension-2 curve needs two independent parameters to unfold in");
+        return usage();
+    }
+    let mut search = p.options.clone();
+    search.max_points = p.model.spec.max_steps.unwrap_or(ContinuationOptions::default().max_points);
+    let cycles = match cycle_run(&a, &p, search) {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+    let run = CycleCurveRun { cycles, second, kind, direction: a.direction, options: p.options.clone() };
+    let seed = match run.find_seed() {
+        Ok(seed) => seed,
+        Err(e) => {
+            eprintln!("{}", e.detail);
+            return exit(EXIT_NO_START);
+        }
+    };
+    if !a.quiet {
+        eprintln!("  seeded from a {} at {} = {:.10} on the cycle branch", seed.kind.abbreviation(), p.param, seed.point.lambda[p.active]);
+    }
+    let result = match run.run_from(&seed) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{}", e.detail);
+            return exit(EXIT_NO_START);
+        }
+    };
+    emit(&a, &p, &result, Some((second, param2)), &format!(" {} curve,", kind.as_str()))
 }
 
 /// Write the run (JSON or CSV, to a file or stdout), then a human-readable

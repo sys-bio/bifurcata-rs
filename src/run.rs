@@ -7,6 +7,7 @@ use crate::codim2::{FoldCurveSystem, HopfCurveSystem, can_switch_at, start_fold_
 use crate::collocation::{PeriodicOrbitCurve, seed_cycle_from_trajectory, start_cycle_branch_at_hopf};
 use crate::newton::{NewtonOptions, NewtonSolver};
 use crate::continuation::{ContinuationEngine, ContinuationOptions, Declined, DefiningSystem};
+use crate::cycle_codim2::{CycleCurveKind, start_cycle_curve};
 use crate::equilibrium::EquilibriumCurve;
 use crate::problem::BifurcationProblem;
 use crate::serialise::RunMetadata;
@@ -572,4 +573,110 @@ pub fn find_first_on_branch(
             options.parameter_max
         ),
     ))
+}
+
+// ---- Bifurcations of cycles in two parameters (M7) ------------------------------
+
+/// A bifurcation of cycles followed in two parameters, as the harness's
+/// `curve --type lpc|pd|ns` does it: the cycle branch of `cycles` (seeded at
+/// a Hopf point or from a trajectory, in `cycles.active`), the first
+/// bifurcation of the requested kind on it, and that point continued in
+/// (`cycles.active`, `second`) with the extended system of
+/// [`crate::cycle_codim2`], each direction on a fresh system (the phase
+/// references move with a curve, as on a cycle branch).
+///
+/// `cycles.options` (with `cycles.cycle_max_points`) bound the search;
+/// `options` bound the curve: its range is the first parameter's, its
+/// `max_points` its own (Delphi: `--max-points` the cycle branch, the
+/// settings file the curve).
+pub struct CycleCurveRun<'a> {
+    pub cycles: CycleRun<'a>,
+    /// The second parameter, free along the curve.
+    pub second: usize,
+    pub kind: CycleCurveKind,
+    /// +1, -1, or 0 for both.
+    pub direction: i32,
+    pub options: ContinuationOptions,
+}
+
+impl<'a> CycleCurveRun<'a> {
+    /// The bifurcation kind on a cycle branch that seeds this curve.
+    pub fn seed_kind(&self) -> BifurcationKind {
+        match self.kind {
+            CycleCurveKind::FoldCycle => BifurcationKind::FoldCycle,
+            CycleCurveKind::PeriodDoubling => BifurcationKind::PeriodDoubling,
+            CycleCurveKind::NeimarkSacker => BifurcationKind::NeimarkSacker,
+        }
+    }
+
+    /// The cycle branch, then the first bifurcation of the right kind on it
+    /// (first branch first).
+    pub fn find_seed(&self) -> Result<BifurcationInfo, SolveStatus> {
+        let p = self.cycles.problem;
+        let run = self.cycles.run().map_err(|e| SolveStatus::fail(e.code, format!("the cycle branch: {}", e.detail)))?;
+        let wanted = self.seed_kind();
+        run.branches.iter().flat_map(|b| b.bifurcations.iter()).find(|b| b.kind == wanted).cloned().ok_or_else(|| {
+            SolveStatus::fail(
+                SolveCode::InvalidInput,
+                format!(
+                    "no {} was found on the cycle branch in {} over [{}, {}], so there is nothing to continue in two parameters",
+                    wanted.as_str(),
+                    p.parameter_name(self.cycles.active),
+                    self.cycles.options.parameter_min,
+                    self.cycles.options.parameter_max
+                ),
+            )
+        })
+    }
+
+    pub fn run(&self) -> Result<RunResult, SolveStatus> {
+        self.run_from(&self.find_seed()?)
+    }
+
+    /// As [`run`](Self::run), from a bifurcation already located on a cycle
+    /// branch (it must carry `raw_x` and `mesh`, as located points do).
+    pub fn run_from(&self, seed: &BifurcationInfo) -> Result<RunResult, SolveStatus> {
+        let p = self.cycles.problem;
+        let (active, second) = (self.cycles.active, self.second);
+        if active == second {
+            return Err(SolveStatus::fail(SolveCode::InvalidInput, "the two parameters must differ: a codimension-2 curve needs two independent parameters to unfold in"));
+        }
+        let mut meta = RunMetadata {
+            model_name: self.cycles.model_name.clone(),
+            model_source: self.cycles.model_source.clone(),
+            state_names: meta_state_names(p),
+            independent_count: p.state_dim(),
+            active_parameter_names: vec![p.parameter_name(active), p.parameter_name(second)],
+            active_parameter_indices: vec![active, second],
+            range_lo: self.options.parameter_min,
+            range_hi: self.options.parameter_max,
+            direction: self.direction,
+            exit_code: EXIT_OK,
+            message: String::new(),
+        };
+        let parameter_names: Vec<String> = (0..p.parameter_count()).map(|k| p.parameter_name(k)).collect();
+        let declined = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let directions: Vec<i32> = if self.direction == 0 { vec![1, -1] } else { vec![self.direction.signum()] };
+        let mut branches = Vec::new();
+        for (d, &dir) in directions.iter().enumerate() {
+            let (curve, x0, _) = start_cycle_curve(self.kind, p, &seed.point, active, second, self.cycles.coll_points)
+                .map_err(|e| SolveStatus::fail(e.code, format!("the {} curve could not be started: {}", self.kind.as_str(), e.detail)))?;
+            let mut engine = ContinuationEngine::with_branch(&curve, self.options.clone(), Branch::new(d));
+            let sink = std::rc::Rc::clone(&declined);
+            engine.on_declined(move |x| sink.borrow_mut().push(x.clone()));
+            engine.initialise(&x0, dir).map_err(|e| SolveStatus {
+                code: e.code,
+                detail: format!("the {} curve could not be started (direction {}): {}", self.kind.as_str(), direction_name(dir), e.detail),
+                ..e
+            })?;
+            engine.run();
+            let mut branch = engine.into_branch();
+            branch.state_names = meta_state_names(p);
+            branch.parameter_names = parameter_names.clone();
+            summarise_direction(&mut meta, &branch, dir, self.options.max_points);
+            branches.push(branch);
+        }
+        let declined = declined.borrow().clone();
+        Ok(RunResult { branches, meta, declined, switch_failures: Vec::new() })
+    }
 }

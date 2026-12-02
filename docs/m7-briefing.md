@@ -361,3 +361,24 @@ is nonsingular wherever the coefficient is defined). Open: reusing the
 corrector's factorisation for the tangent (would move every branch's
 points slightly, baselines included); a 21-unknowns-per-node curve still
 costs about 100 ms a point, dominated by the condensed factorisation.
+
+**Step 7** (this commit). `CycleCurveRun` in `run.rs` (a `CycleRun`, the
+first LPC, PD or NS on its branch, the curve both ways on fresh systems)
+and the harness's `curve --type lpc|pd|ns` with the `cycles` seeding
+options (decision 6): `--max-points` bounds the cycle branch, the settings
+file and the model's block the curve, the Hopf search the model's own limit
+or the default. The two Delphi baselines, compared as curves with Delphi's
+first point skipped (its starting orbit; with it the check read 8.4e-3):
+Morris-Lecar's fold-of-cycles curve, 59 points within 4.7e-5 of ours;
+Rossler's period-doubling curve, 136 points within 2e-10 and 138 points to
+the bound as in Delphi; no codim-2 points in either. Delphi's independent
+cross-check redone with ours (the curve against a cycle branch with the
+second parameter pinned): Morris-Lecar 90.7812293 / 90.7812423 (Delphi
+90.7812426), Rossler 3.48938105 / 3.48938092 (Delphi 3.4893805), the curve
+interpolated quadratically (a chord was 7e-4 out on Morris-Lecar's steep
+curve, which first looked like a curve error). A closed-form CI test of the
+whole route on the Bautin form (subcritical Hopf, the fold at m1 = -1/4,
+the curve m1 = -m2^2/4), and the "no PD on this branch" message. 4
+mutations, all caught; "the curve kind ignored" only by the Delphi
+baseline, so not in CI. Open: a Neimark-Sacker curve has no Delphi baseline
+(Delphi never ran one); MatCont's circuit covers it (step 3).
