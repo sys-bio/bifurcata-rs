@@ -28,6 +28,7 @@ pub mod collocation;
 pub mod complex;
 pub mod condensation;
 pub mod continuation;
+pub mod cycle_codim2;
 pub mod derivatives;
 pub mod equilibrium;
 pub mod linalg;

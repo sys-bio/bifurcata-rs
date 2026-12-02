@@ -84,6 +84,10 @@ sync never breaks its implementation.
   `seed_cycle_from_trajectory`.
 - `src/condensation.rs` — `BlockShape`, `CondensedLu`, `Factorization`:
   condensation of parameters for block-structured Jacobians.
+- `src/cycle_codim2.rs` — bifurcations of cycles in two parameters (M7):
+  `CycleCurveSystem` (the extended system, x and v interleaved per node so
+  condensation applies), `start_fold_cycle_curve` from a fold located on a
+  cycle branch. So far the fold of cycles only.
 - `src/serialise.rs` — `bifurcata/1` JSON (write, load), settings files, CSV,
   the comparator.
 - `src/run.rs` — an equilibrium run as the harness does it (both directions,
@@ -295,6 +299,23 @@ sync never breaks its implementation.
   the fast Morris-Lecar, PD -4.267675e-2 and +4.268472e-2 on the adaptive
   control) and the period-doubled branch (switching at a PD exists neither
   in Delphi nor here).
+- **The fold-of-cycles curve** (M7 step 1). Delphi's closed-form target,
+  the Bautin normal form, has h = dT/dr = 0, so it cannot see whether h is
+  in the system at all. Ours adds a rotation speeding up with the radius
+  (omega + b r^2): the fold is still exact, with h = -4 pi b r / Omega^2,
+  and "h dropped from the null-vector rows" is caught by four tests. The
+  Jacobian's new term, d(f_x v)/dx, comes from the trait method
+  `jacobian_directional_derivative` (default: one central difference of
+  the model's Jacobian along v; nitro's Jacobian is exact, so that is
+  accurate to the step squared), and d(f_x)/dlambda likewise from
+  `jacobian_parameter_derivative`. The engine discards condensation
+  declines, so a wrong block shape would silently factor densely and an
+  "agrees with the dense solve" check passes anyway: the shape is tested
+  by factoring the augmented matrix with `CondensedLu` directly. Located
+  cycle bifurcations now carry their `mesh` (raw_x alone cannot be read
+  back on an adapted mesh); the Bautin circles keep a uniform mesh, so
+  that is tested on a deliberately non-uniform one. The curve does not
+  adapt its own mesh (neither did Delphi's).
 - **`CurveRun` bounds only its first parameter.** The catalytic oscillator's
   fold curve runs off to k -> infinity while q2 levels out, so it ends only
   at the point limit. A range for the second parameter is worth adding.

@@ -335,6 +335,60 @@ impl<P: BifurcationProblem> PeriodicOrbitSystem<P> {
         self.node_value(x, node).iter().zip(centre).map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt()
     }
 
+    /// At collocation point c of interval j: the Lagrange values of the
+    /// interval's m + 1 nodes, their t-derivatives (divided by the interval
+    /// width already), and the quadrature weight w_c h_j. For systems built
+    /// on this mesh (the cycle codimension-2 curves).
+    pub(crate) fn coll_coeffs(&self, interval: usize, c: usize) -> (Vec<f64>, Vec<f64>, f64) {
+        let h = self.mesh[interval + 1] - self.mesh[interval];
+        let lv = self.basis.value[c].clone();
+        let ld = self.basis.deriv[c].iter().map(|d| d / h).collect();
+        (lv, ld, self.gauss.weights[c] * h)
+    }
+
+    /// The node index of local node k (0..=m) of interval j.
+    pub(crate) fn node_of(&self, interval: usize, local: usize) -> usize {
+        self.node_index(interval, local)
+    }
+
+    /// The phase reference's derivative at collocation point c of interval
+    /// j, or None if there is no reference.
+    pub(crate) fn reference_at(&self, interval: usize, c: usize) -> Option<Vec<f64>> {
+        self.ref_deriv.as_ref().map(|d| self.ref_at(d, interval, c))
+    }
+
+    /// The integral over the orbit of <a(t), b(t)> for two node-major arrays
+    /// of n per node, by the collocation's Gauss rule on the interpolants.
+    pub fn integral_inner(&self, a: &[f64], b: &[f64]) -> f64 {
+        let mut s = 0.0;
+        for j in 0..self.nint {
+            for c in 0..self.m {
+                let (_, _, w) = self.coll_coeffs(j, c);
+                let (av, _) = self.state_at(a, j, c);
+                let (bv, _) = self.state_at(b, j, c);
+                s += w * av.iter().zip(&bv).map(|(p, q)| p * q).sum::<f64>();
+            }
+        }
+        s
+    }
+
+    /// The phase integral of a node-major array: the integral of
+    /// <a(t), xref'(t)>, 0 with no reference. The orbit's phase row is this
+    /// of x; a null vector's phase row is this of v.
+    pub fn phase_integral(&self, a: &[f64]) -> f64 {
+        let Some(d) = &self.ref_deriv else { return 0.0 };
+        let mut s = 0.0;
+        for j in 0..self.nint {
+            for c in 0..self.m {
+                let (_, _, w) = self.coll_coeffs(j, c);
+                let (av, _) = self.state_at(a, j, c);
+                let rv = self.ref_at(d, j, c);
+                s += w * av.iter().zip(&rv).map(|(p, q)| p * q).sum::<f64>();
+            }
+        }
+        s
+    }
+
     /// The reference derivative interpolated to collocation point c of
     /// interval j (the phase integrand's second factor).
     fn ref_at(&self, d: &[f64], interval: usize, c: usize) -> Vec<f64> {
@@ -721,6 +775,8 @@ impl<P: BifurcationProblem> DefiningSystem for PeriodicOrbitCurve<P> {
         }
 
         let mut info = BifurcationInfo { point: self.decode(x), confidence: Confidence::Spectrum, ..Default::default() };
+        // The mesh raw_x lives on: a curve continued from here needs it.
+        info.point.mesh = self.orbit.borrow().mesh().to_vec();
         let period = self.period_of(x);
         info.normal_form.set("trivialMultiplierError", trivial_error);
         info.normal_form.set("period", period);

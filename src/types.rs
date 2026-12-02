@@ -468,6 +468,10 @@ pub struct CurvePoint {
     /// the same points as `tangent`: anything that continues from a located
     /// bifurcation needs it.
     pub raw_x: Vec<f64>,
+    /// A periodic orbit's mesh (nint + 1 points from 0 to 1) that `raw_x` is
+    /// discretised on. Set on located cycle bifurcations only: the mesh
+    /// adapts along a cycle branch, so `raw_x` alone cannot be read back.
+    pub mesh: Vec<f64>,
 }
 
 impl CurvePoint {
