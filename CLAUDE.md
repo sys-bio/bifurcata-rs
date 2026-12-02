@@ -87,7 +87,8 @@ sync never breaks its implementation.
 - `src/cycle_codim2.rs` — bifurcations of cycles in two parameters (M7):
   `CycleCurveSystem` (the extended system, x and v interleaved per node so
   condensation applies), `start_cycle_curve` from a bifurcation located on
-  a cycle branch. So far the fold of cycles and the period doubling.
+  a cycle branch: the fold of cycles, the period doubling and the
+  Neimark-Sacker (complex null vector, theta an unknown).
 - `src/serialise.rs` — `bifurcata/1` JSON (write, load), settings files, CSV,
   the comparator.
 - `src/run.rs` — an equilibrium run as the harness does it (both directions,
@@ -327,6 +328,23 @@ sync never breaks its implementation.
   4.8418351 and 9.0583182, against MatCont's 1.698711, 0.6782783, 4.841835,
   9.058318. The start is the located point as the engine's corrector left
   it (orbit block 9.6e-9), not re-solved as Delphi did (5e-13).
+- **The Neimark-Sacker curve** (M7 step 3): 3n per node (x, v_re, v_im),
+  theta an unknown, v(1) = exp(i theta) v(0), and a row pinning the
+  complex null vector's phase against a reference refreshed at each
+  accepted point. The seed takes theta from the multipliers first; the
+  rotated operator's null space is 2-dimensional (v and i v), any vector
+  in it will do. Delphi's `TNSExact` (decoupled transverse block) to a = 0
+  at 1e-12 and theta = 2 pi W at 1e-9, at theta = 0.6 pi (a reversed
+  rotation hides at pi); MatCont's electronic circuit (8.5.4) for a null
+  vector coupled to the orbit: its point E0 is at epsilon = -6e-6, not 0,
+  and the curve is steep in epsilon there (kappa moves 2.2e-3, nu 3.8e-5
+  between -6e-6 and 0), so it is compared at MatCont's own epsilon: nu
+  -0.5916122804, period 8.7935725, kappa 0.8224046 against -0.591612,
+  8.793572, 0.822406 (the first Neimark-Sacker curve this library or
+  Delphi has run on a model). A start's orbit phase row is measured
+  against the orbit itself, whose derivative jumps at mesh points: 8.4e-7
+  there with everything else below 1e-8, so starts are checked block by
+  block.
 - **`CurveRun` bounds only its first parameter.** The catalytic oscillator's
   fold curve runs off to k -> infinity while q2 levels out, so it ends only
   at the point limit. A range for the second parameter is worth adding.

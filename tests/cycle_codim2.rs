@@ -538,3 +538,225 @@ fn the_period_doubling_jacobian_and_shape() {
     let rel = xc.iter().zip(&xd).map(|(p, q)| (p - q).abs()).fold(0.0, f64::max) / max_abs(&xd);
     assert!(rel < 1e-9, "the condensed solve agrees with the dense one ({rel:.3e})");
 }
+
+// ---- Neimark-Sacker ----
+
+/// Delphi's `TNSExact`: the unit circle (period 2 pi) with a transverse block
+/// u' = a u - W v, v' = W u + a v, constant along it. Multipliers 1, the
+/// radial exp(-2T), and the transverse pair exp(aT) exp(+-i W T): the NS locus
+/// is exactly a = 0 and the angle exactly theta = 2 pi W. Parameters [a, W].
+/// The transverse block is DECOUPLED from the cycle, so this exercises the
+/// complex boundary rows, the free angle, the phase row and the
+/// continuation, not a complex null vector coupled to the orbit (the
+/// electronic circuit in matcont_cycles.rs does that).
+struct NsExact;
+
+impl BifurcationProblem for NsExact {
+    fn state_dim(&self) -> usize {
+        4
+    }
+    fn parameter_count(&self) -> usize {
+        2
+    }
+    fn residual(&self, u: &[f64], l: &[f64], r: &mut [f64]) {
+        let rr = u[0] * u[0] + u[1] * u[1];
+        r[0] = u[0] - u[1] - u[0] * rr;
+        r[1] = u[0] + u[1] - u[1] * rr;
+        r[2] = l[0] * u[2] - l[1] * u[3];
+        r[3] = l[1] * u[2] + l[0] * u[3];
+    }
+    fn jacobian(&self, u: &[f64], l: &[f64], j: &mut Matrix) {
+        *j = Matrix::from_row_major(
+            4,
+            4,
+            &[
+                1.0 - (3.0 * u[0] * u[0] + u[1] * u[1]),
+                -1.0 - 2.0 * u[0] * u[1],
+                0.0,
+                0.0,
+                1.0 - 2.0 * u[0] * u[1],
+                1.0 - (u[0] * u[0] + 3.0 * u[1] * u[1]),
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                l[0],
+                -l[1],
+                0.0,
+                0.0,
+                l[1],
+                l[0],
+            ],
+        );
+    }
+}
+
+/// The exact Neimark-Sacker point at rotation rate w, packed, the growth rate
+/// displaced by da: orbit (cos, sin, 0, 0), T = 2 pi, theta = 2 pi w, and the
+/// null vector s exp(i phi) (0, 0, 1, -i) with phi = theta t and s = 1/sqrt 2
+/// (int |v|^2 = 1). `theta_sign` -1 packs the REVERSED rotation.
+fn exact_ns(sys: &CycleCurveSystem<NsExact>, nint: usize, w: f64, da: f64, theta_sign: f64) -> Vec<f64> {
+    let nodes = nint * 4 + 1;
+    let theta = 2.0 * PI * w;
+    let s = 1.0 / 2f64.sqrt();
+    let (mut orbit, mut vre, mut vim) = (vec![0.0; 4 * nodes], vec![0.0; 4 * nodes], vec![0.0; 4 * nodes]);
+    for k in 0..nodes {
+        let t = k as f64 / (nint * 4) as f64;
+        let phi = theta * t;
+        orbit[4 * k] = (2.0 * PI * t).cos();
+        orbit[4 * k + 1] = (2.0 * PI * t).sin();
+        vre[4 * k + 2] = s * phi.cos();
+        vre[4 * k + 3] = s * phi.sin();
+        vim[4 * k + 2] = s * phi.sin();
+        vim[4 * k + 3] = -s * phi.cos();
+    }
+    sys.pack_complex(&orbit, 2.0 * PI, &vre, &vim, theta_sign * theta, (da, w))
+}
+
+fn ns_system(nint: usize) -> CycleCurveSystem<NsExact> {
+    CycleCurveSystem::new(CycleCurveKind::NeimarkSacker, NsExact, &[0.0, 0.3], 0, 1, nint, 4).unwrap()
+}
+
+fn exact_ns_residual(nint: usize, da: f64, theta_sign: f64) -> f64 {
+    let sys = ns_system(nint);
+    let x = exact_ns(&sys, nint, 0.3, da, theta_sign);
+    let mut g = vec![0.0; sys.system_dim() - 1];
+    sys.residual(&x, &mut g);
+    max_abs(&g)
+}
+
+#[test]
+fn the_neimark_sacker_system_against_a_closed_form() {
+    // Orbit, period, complex null vector and theta all written down; W = 0.3
+    // puts theta at 0.6 pi, clear of 0 and pi.
+    let at = exact_ns_residual(20, 0.0, 1.0);
+    assert!(at < 1e-4, "at the exact Neimark-Sacker the residual is {at:.3e}");
+    let off = exact_ns_residual(20, 0.05, 1.0);
+    assert!(off > 1e-2, "with the transverse growth at 0.05 instead of 0 it is {off:.3e}");
+    let (e1, e2) = (exact_ns_residual(10, 0.0, 1.0), exact_ns_residual(20, 0.0, 1.0));
+    let order = (e1 / e2).ln() / 2f64.ln();
+    assert!((order - 4.0).abs() < 0.2, "falling at order {order:.2} ({e1:.3e} to {e2:.3e}), as the fold's does");
+    // A sign error in the rotation hides at theta = pi (sin theta = 0, the
+    // period doubling's condition) and Delphi found it only away from pi:
+    // here, the reversed rotation must not satisfy the system.
+    let reversed = exact_ns_residual(20, 0.0, -1.0);
+    assert!(reversed > 1e-1, "the reversed rotation does not satisfy it ({reversed:.3e})");
+}
+
+#[test]
+fn continuing_a_neimark_sacker_curve() {
+    let opts = ContinuationOptions { parameter_min: -1.0, parameter_max: 1.0, initial_step: 0.02, max_step: 0.05, max_points: 31, detect_bifurcations: false, ..ContinuationOptions::default() };
+    let sys = ns_system(20);
+    let x0 = exact_ns(&sys, 20, 0.3, 0.0, 1.0);
+    let mut engine = ContinuationEngine::new(&sys, opts);
+    engine.initialise(&x0, 1).expect("the Neimark-Sacker curve starts from the exact point");
+    engine.run();
+    let last_x = engine.current_x().to_vec();
+    let branch = engine.into_branch();
+    let (first_w, last_w) = (branch.points[0].lambda[1], branch.points.last().unwrap().lambda[1]);
+    assert!(branch.points.len() > 15, "{} points, W from {first_w:.5} to {last_w:.5}", branch.points.len());
+    assert!((last_w - first_w).abs() > 0.05, "W moves ({first_w:.5} -> {last_w:.5})");
+    let worst_a = branch.points.iter().map(|p| p.lambda[0].abs()).fold(0.0, f64::max);
+    let worst_t = branch.points.iter().map(|p| (p.period - 2.0 * PI).abs()).fold(0.0, f64::max);
+    assert!(worst_a < 1e-12, "every point sits on a = 0 to {worst_a:.3e}");
+    assert!(worst_t < 1e-8, "with period 2 pi to {worst_t:.3e}");
+    // The complex null vector's phase reference follows the curve too: after
+    // the run it is the last accepted null vector (a stale one still pins the
+    // phase here, so nothing else notices; found by mutation).
+    let parts = sys.parts(&last_x);
+    let (re, im) = sys.null_reference().expect("a reference");
+    let d = re.iter().zip(&parts.v).chain(im.iter().zip(&parts.v_im)).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    assert!(d == 0.0, "the null vector's reference is the last accepted one (max |diff| = {d:.3e})");
+    // theta is an UNKNOWN here, solved for rather than supplied.
+    let theta = sys.parts(&last_x).theta;
+    assert!((theta - 2.0 * PI * last_w).abs() < 1e-9, "and the angle it carries is 2 pi W ({theta:.10} against {:.10})", 2.0 * PI * last_w);
+}
+
+#[test]
+fn the_neimark_sacker_jacobian_and_shape() {
+    let sys = ns_system(6);
+    let x0 = exact_ns(&sys, 6, 0.3, 0.0, 1.0);
+    sys.set_auto_phase(false);
+    let x: Vec<f64> = x0.iter().enumerate().map(|(k, v)| v * (1.0 + 0.05 * ((k as f64) * 0.9).sin()) + 0.01 * ((k as f64) * 0.31).cos()).collect();
+    let dim = sys.system_dim();
+    let mut analytic = Matrix::zeros(dim - 1, dim);
+    sys.jacobian(&x, &mut analytic);
+    let (mut gp, mut gm) = (vec![0.0; dim - 1], vec![0.0; dim - 1]);
+    let mut worst: f64 = 0.0;
+    for col in 0..dim {
+        let step = 1e-6 * x[col].abs().max(1.0);
+        let (mut xp, mut xm) = (x.clone(), x.clone());
+        xp[col] += step;
+        xm[col] -= step;
+        sys.residual(&xp, &mut gp);
+        sys.residual(&xm, &mut gm);
+        for row in 0..dim - 1 {
+            let fd = (gp[row] - gm[row]) / (2.0 * step);
+            worst = worst.max((analytic[(row, col)] - fd).abs() / fd.abs().max(1.0));
+        }
+    }
+    assert!(worst < 1e-6, "every entry agrees with central differences (worst {worst:.3e})");
+    let mut a = Matrix::zeros(dim, dim);
+    for i in 0..dim - 1 {
+        for j in 0..dim {
+            a[(i, j)] = analytic[(i, j)];
+        }
+    }
+    for j in 0..dim {
+        a[(dim - 1, j)] = 1.0 / (1.0 + j as f64);
+    }
+    let shape = sys.block_shape().unwrap();
+    assert_eq!((shape.state_dim, shape.border_cols, shape.dim()), (12, 4, dim), "3n per node; T, theta and both parameters");
+    let condensed = bifurcata::condensation::CondensedLu::factor(&a, shape).expect("condensation accepts the NS shape");
+    let rhs: Vec<f64> = (0..dim).map(|k| ((k as f64) * 0.37).sin()).collect();
+    let (xc, xd) = (condensed.solve(&rhs).unwrap(), bifurcata::linalg::Lu::new(&a).unwrap().solve(&rhs).unwrap());
+    let rel = xc.iter().zip(&xd).map(|(p, q)| (p - q).abs()).fold(0.0, f64::max) / max_abs(&xd);
+    assert!(rel < 1e-9, "the condensed solve agrees with the dense one ({rel:.3e})");
+}
+
+#[test]
+fn a_neimark_sacker_curve_from_one_located_on_a_cycle_branch() {
+    // The whole route: the unit circle continued in a from a = -0.3 (W =
+    // 0.3), the Neimark-Sacker located at a = 0, theta read from the
+    // multipliers, the complex null vector seeded, and the curve continued.
+    let w = 0.3;
+    let cycles = PeriodicOrbitCurve::new(NsExact, &[-0.3, w], 0, 20, 4).unwrap();
+    let x0 = cycles.predict_from_hopf(&[0.0, 0.0, 0.0, 0.0], &[1.0, 0.0, 0.0, 0.0], &[0.0, -1.0, 0.0, 0.0], 1.0, 1.0, -0.3);
+    let mut engine = ContinuationEngine::new(&cycles, ContinuationOptions { parameter_min: -0.5, parameter_max: 0.5, max_points: 100, ..ContinuationOptions::default() });
+    engine.initialise(&x0, 1).unwrap();
+    engine.run();
+    let branch = engine.into_branch();
+    let ns = &branch.bifurcations.iter().find(|i| i.kind == BifurcationKind::NeimarkSacker).expect("a Neimark-Sacker on the branch").point;
+    assert!(ns.lambda[0].abs() < 1e-8, "located at a = 0 ({:.3e})", ns.lambda[0]);
+
+    let (curve, x0, sigma) = start_cycle_curve(CycleCurveKind::NeimarkSacker, NsExact, ns, 0, 1, 4).unwrap();
+    assert!(sigma < 1e-8, "the rotated operator is singular there ({sigma:.3e})");
+    let theta = curve.parts(&x0).theta;
+    assert!((theta - 2.0 * PI * w).abs() < 1e-9, "theta from the multipliers is 2 pi W ({theta:.10})");
+    let mut g = vec![0.0; curve.system_dim() - 1];
+    curve.residual(&x0, &mut g);
+    // Block by block: the orbit's phase row is measured against the orbit
+    // itself, whose derivative jumps at mesh points, so it is not zero even
+    // for an exact solution (M6; here 8.4e-7 with everything else below
+    // 1e-8). Lumping it in would set the check to the loosest thing in it.
+    let phase_row = g.len() - 3;
+    let rest = g.iter().enumerate().filter(|(i, _)| *i != phase_row).map(|(_, v)| v.abs()).fold(0.0, f64::max);
+    assert!(rest < 1e-7, "the start satisfies the extended system ({rest:.3e}, the orbit's phase row aside)");
+    assert!(g[phase_row].abs() < 1e-5, "and the orbit's phase row is the reference's own jump error ({:.3e})", g[phase_row]);
+
+    let opts = ContinuationOptions { parameter_min: -1.0, parameter_max: 1.0, initial_step: 0.02, max_step: 0.05, max_points: 20, detect_bifurcations: false, ..ContinuationOptions::default() };
+    for direction in [1, -1] {
+        let mut engine = ContinuationEngine::new(&curve, opts.clone());
+        engine.initialise(&x0, direction).unwrap();
+        engine.run();
+        let last_x = engine.current_x().to_vec();
+        let branch = engine.into_branch();
+        let last = branch.points.last().unwrap();
+        assert!(branch.points.len() > 10, "direction {direction}: {} points", branch.points.len());
+        assert!((last.lambda[1] - w).abs() > 0.02, "direction {direction}: W moves ({:.5})", last.lambda[1]);
+        let worst_a = branch.points.iter().map(|p| p.lambda[0].abs()).fold(0.0, f64::max);
+        assert!(worst_a < 1e-10, "direction {direction}: on a = 0 to {worst_a:.3e}");
+        let theta = curve.parts(&last_x).theta;
+        assert!((theta - 2.0 * PI * last.lambda[1]).abs() < 1e-8, "direction {direction}: theta = 2 pi W ({theta:.10})");
+    }
+}

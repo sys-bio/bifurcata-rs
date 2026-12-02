@@ -272,6 +272,7 @@ fn the_fast_morris_lecar_cycles_match_matcont() {
 struct ElectronicCircuit;
 
 const NU: usize = 5;
+const EPSILON: usize = 6;
 const CIRCUIT_P0: [f64; 7] = [0.5, -0.6, 0.6, 0.32858, 0.93358, -0.9, 0.001];
 
 impl BifurcationProblem for ElectronicCircuit {
@@ -460,4 +461,71 @@ fn the_adaptive_control_period_doubling_curve_matches_matcont() {
     relative(top.1, 4.841835, 1e-6, "its period");
     printed(bottom.0, 0.6782783, 1e-7, "the lower 1:2 resonance's beta");
     relative(bottom.1, 9.058318, 1e-6, "its period");
+}
+
+#[test]
+fn the_electronic_circuit_neimark_sacker_curve_matches_matcont() {
+    use bifurcata::continuation::ContinuationEngine;
+    use bifurcata::cycle_codim2::{CycleCurveKind, start_cycle_curve};
+    use bifurcata::types::StepResult;
+    // Pages 93-95: the Neimark-Sacker on the cycle branch (epsilon = 0.001,
+    // N = 25, m = 4) continued in (nu, epsilon) until epsilon = 0 (MatCont's
+    // user function), which is the torus bifurcation of the UNPERTURBED
+    // circuit, printed as
+    //   "label = E0, x = ( ... 8.793572 -0.591612 -0.000006 0.822406 )"
+    // (period, nu, epsilon, and kappa = cos theta). MatCont's E0 is at
+    // epsilon = -6e-6, not 0 (it ran this curve with VarTolerance and
+    // FunTolerance at 1e-4), and the curve is steep in epsilon there: from
+    // -6e-6 to 0, kappa moves by 2.2e-3 and nu by 3.8e-5 (ours at epsilon = 0:
+    // nu -0.5916502, period 8.7941516, kappa 0.8201775). So the comparison is
+    // at MatCont's own epsilon.
+    let options = ContinuationOptions { parameter_min: -0.9, parameter_max: -0.5, ..ContinuationOptions::default() };
+    let cycles = CycleRun {
+        problem: &ElectronicCircuit,
+        model_name: "torBPC".into(),
+        model_source: "MatCont manual 8.5.4".into(),
+        lambda0: CIRCUIT_P0.to_vec(),
+        active: NU,
+        u0: vec![0.00125, -0.001, 0.00052502],
+        direction: 0,
+        seed: CycleSeed::Hopf,
+        intervals: 25,
+        coll_points: 4,
+        options: options.clone(),
+        cycle_max_points: Some(200),
+    }
+    .run()
+    .unwrap();
+    let ns = nearest(&cycles, BifurcationKind::NeimarkSacker, -0.5957506, NU, "the circuit's cycles");
+    let (curve, x0, sigma) = start_cycle_curve(CycleCurveKind::NeimarkSacker, ElectronicCircuit, &ns.point, NU, EPSILON, 4).unwrap();
+    assert!(sigma < 1e-6, "a genuine Neimark-Sacker ({sigma:.3e})");
+    let opts = ContinuationOptions { parameter_min: -0.9, parameter_max: -0.5, max_points: 200, detect_bifurcations: false, ..ContinuationOptions::default() };
+    let mut found = None;
+    for direction in [1, -1] {
+        let mut engine = ContinuationEngine::new(&curve, opts.clone());
+        engine.initialise(&x0, direction).unwrap();
+        let mut prev = engine.current_x().to_vec();
+        let iq = curve.index_q();
+        while engine.step() == StepResult::Ok {
+            let now = engine.current_x().to_vec();
+            let target = -0.000006;
+            if (prev[iq] - target) * (now[iq] - target) <= 0.0 {
+                let f = (prev[iq] - target) / (prev[iq] - now[iq]);
+                let guess: Vec<f64> = prev.iter().zip(&now).map(|(a, b)| a + f * (b - a)).collect();
+                found = Some(pin_on_curve(&curve, &guess, iq, -0.000006));
+                break;
+            }
+            prev = now;
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    let x = found.expect("the Neimark-Sacker curve reaches epsilon = -6e-6");
+    let parts = curve.parts(&x);
+    let (nu, period, kappa) = (x[curve.index_p()], x[curve.index_t()], parts.theta.cos());
+    // Measured: nu -0.5916122804, period 8.7935725, kappa 0.8224046.
+    printed(nu, -0.591612, 1e-6, "E0's nu");
+    relative(period, 8.793572, 1e-6, "E0's period");
+    printed(kappa, 0.822406, 2e-6, "E0's kappa = cos theta");
 }
