@@ -99,7 +99,9 @@ no callback-only access) so they cross that boundary easily.
   closed-form `pp2` and `lab2` (feature `antimony`), and `matcont`: the
   MatCont manual's catalytic oscillator (August 2019 manual, sections 8.1.5
   and 8.2.5, pp. 70-77), hand-coded, against its printed H/LP/CP/BT/GH
-  points.
+  points; `matcont_cycles`: the manual's periodic-orbit examples, the
+  adaptive control system (7.7 and 8.3.5, pp. 60-62, 80-81) and the fast
+  Morris-Lecar equations (8.4.4, pp. 85-88), hand-coded.
 
 ## Conventions
 
@@ -254,6 +256,24 @@ no callback-only access) so they cross that boundary easily.
   depend on the mesh history: `trivialMultiplierError` is not compared, and
   `amplitude` (peak to peak over the nodes; Morris-Lecar's spike, 0.19%
   apart) only to 1%. Morris-Lecar's LPC agrees to 9e-7 in Iapp.
+- **Against MatCont's printed cycle examples** (M6 step 7,
+  `tests/matcont_cycles.rs`): the adaptive control system's two period
+  doublings at alpha = +-0.6303020 to its seven printed figures (ours
+  0.6303020075), period 6.364071; the neutral-saddle cycle at alpha ~ 0
+  (MatCont labels it "Neimark-Sacker" and its manual says it is a neutral
+  saddle) declined as a real pair, with MatCont's period 6.433818 to 1e-5;
+  nothing at the Hopf point, where MatCont prints a degenerate LPC and BPC.
+  The fast Morris-Lecar: every equilibrium point to the printed six
+  decimals, l1 to 4e-5, |a| to 1e-5 (MatCont's sign again opposite), and
+  the fold of cycles at y = 0.0845694838 against 8.456948e-2 (within half
+  the last digit), period 4.222010 against 4.222012. Past the fold the
+  branch turns back below the Hopf point towards a homoclinic orbit near
+  y = 0.0729. Not checked: the normal-form coefficients of the LPC and PD
+  (Delphi computes them in Stage 5, `CycleCodim2.pas`, so they come with
+  M7; MatCont's printed values are references for it: LPC -0.2334578 on
+  the fast Morris-Lecar, PD -4.267675e-2 and +4.268472e-2 on the adaptive
+  control) and the period-doubled branch (switching at a PD exists neither
+  in Delphi nor here).
 - **`CurveRun` bounds only its first parameter.** The catalytic oscillator's
   fold curve runs off to k -> infinity while q2 levels out, so it ends only
   at the point limit. A range for the second parameter is worth adding.
@@ -270,7 +290,9 @@ no callback-only access) so they cross that boundary easily.
   orbit within 3x the predictor's amplitude is the Hopf itself). Where a
   branch from a Hopf point turns at zero amplitude, the shrinking-orbit
   guard declines it first; the origin guard is for a turn located at an
-  amplitude near the starting one, which no test here produces. On a
+  amplitude near the starting one, which no test here produces (the
+  adaptive control's BPC at its Hopf point is declined by it, but the
+  shrinking-orbit guard would decline it too). On a
   re-mesh (M6 step 4): the collapse-onto-the-trivial-orbit revert (no
   re-solve here collapses), and in the engine, dropping the secant (only
   the secant predictor reads it) and re-evaluating the test functions (a
