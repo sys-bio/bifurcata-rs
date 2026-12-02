@@ -21,10 +21,17 @@
 //! singular: a fold of cycles. h is not decoration: the null direction lives
 //! in (x, T), and a fold can turn with the period changing.
 //!
+//! **The period doubling** is the same with h dropped, v(1) = -v(0), and no
+//! phase row for v: an antiperiodic v cannot absorb a multiple of x' (which
+//! is periodic), so there is no translation freedom for a phase row to
+//! remove. Unknowns (x, T, v, lambda_p, lambda_q). It has no closed form: a
+//! multiplier at -1 needs time-varying transverse dynamics, so a PD curve is
+//! checked against `floquet_multipliers`, a different construction.
+//!
 //! **The layout interleaves x and v per node** (M7 decision 4): node k holds
 //! (x_k, v_k), so the matrix has the almost-block-diagonal shape of an orbit
-//! of dimension 2n with four trailing columns (T, h, lambda_p, lambda_q), and
-//! condensation applies to it unchanged. Rows: per interval, per collocation
+//! of dimension 2n with trailing columns (T, h, lambda_p, lambda_q; no h for
+//! a period doubling), and condensation applies to it unchanged. Rows: per interval, per collocation
 //! point, the n orbit rows then the n null-vector rows; then x's
 //! periodicity, v's boundary condition, the two phase rows and the
 //! normalisation (the engine appends the arclength row).
@@ -53,12 +60,28 @@ use crate::types::{BifurcationInfo, BifurcationKind, CurvePoint, SolveCode, Solv
 pub enum CycleCurveKind {
     /// A fold of cycles (LPC): a multiplier at +1 with the branch turning.
     FoldCycle,
+    /// A period doubling (PD): a multiplier at -1.
+    PeriodDoubling,
 }
 
 impl CycleCurveKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             CycleCurveKind::FoldCycle => "foldCycle",
+            CycleCurveKind::PeriodDoubling => "periodDoubling",
+        }
+    }
+
+    /// Whether the null vector carries a period component h.
+    fn has_h(&self) -> bool {
+        *self == CycleCurveKind::FoldCycle
+    }
+
+    /// The null vector's boundary condition, v(1) = sign v(0).
+    fn boundary_sign(&self) -> f64 {
+        match self {
+            CycleCurveKind::FoldCycle => 1.0,
+            CycleCurveKind::PeriodDoubling => -1.0,
         }
     }
 }
@@ -120,16 +143,22 @@ impl<P: BifurcationProblem> CycleCurveSystem<P> {
         self.width() * self.nodes
     }
 
-    pub fn index_h(&self) -> usize {
-        self.index_t() + 1
+    /// h's index (a fold of cycles only).
+    pub fn index_h(&self) -> Option<usize> {
+        self.kind.has_h().then(|| self.index_t() + 1)
     }
 
     pub fn index_p(&self) -> usize {
-        self.index_t() + 2
+        self.index_t() + 1 + usize::from(self.kind.has_h())
     }
 
     pub fn index_q(&self) -> usize {
-        self.index_t() + 3
+        self.index_p() + 1
+    }
+
+    /// Trailing columns: T, h (fold only), lambda_p, lambda_q.
+    fn border_cols(&self) -> usize {
+        self.index_q() + 1 - self.index_t()
     }
 
     /// Re-point the phase reference at each accepted point (on by default).
@@ -139,7 +168,8 @@ impl<P: BifurcationProblem> CycleCurveSystem<P> {
     }
 
     /// Pack a point from its parts (`orbit` and `v` node-major, n per node),
-    /// adopting the orbit as the phase reference, as a start must.
+    /// adopting the orbit as the phase reference, as a start must. `h` is
+    /// ignored for a period doubling.
     pub fn pack(&self, orbit: &[f64], period: f64, v: &[f64], h: f64, value_p: f64, value_q: f64) -> Vec<f64> {
         let (n, w) = (self.n, self.width());
         let mut x = vec![0.0; self.system_dim()];
@@ -148,7 +178,9 @@ impl<P: BifurcationProblem> CycleCurveSystem<P> {
             x[k * w + n..(k + 1) * w].copy_from_slice(&v[k * n..(k + 1) * n]);
         }
         x[self.index_t()] = period;
-        x[self.index_h()] = h;
+        if let Some(ih) = self.index_h() {
+            x[ih] = h;
+        }
         x[self.index_p()] = value_p;
         x[self.index_q()] = value_q;
         let mut inner = orbit[..n * self.nodes].to_vec();
@@ -159,7 +191,7 @@ impl<P: BifurcationProblem> CycleCurveSystem<P> {
     }
 
     /// The pieces back: (orbit node values with T appended, as the orbit
-    /// system's unknowns; v; h).
+    /// system's unknowns; v; h, 0 for a period doubling).
     pub fn unpack(&self, x: &[f64]) -> (Vec<f64>, Vec<f64>, f64) {
         let (n, w) = (self.n, self.width());
         let mut inner = vec![0.0; n * self.nodes + 1];
@@ -169,7 +201,7 @@ impl<P: BifurcationProblem> CycleCurveSystem<P> {
             v[k * n..(k + 1) * n].copy_from_slice(&x[k * w + n..(k + 1) * w]);
         }
         inner[n * self.nodes] = x[self.index_t()];
-        (inner, v, x[self.index_h()])
+        (inner, v, self.index_h().map_or(0.0, |ih| x[ih]))
     }
 
     /// Move the orbit system's parameters to x's.
@@ -184,7 +216,7 @@ impl<P: BifurcationProblem> CycleCurveSystem<P> {
 
 impl<P: BifurcationProblem> DefiningSystem for CycleCurveSystem<P> {
     fn system_dim(&self) -> usize {
-        self.width() * self.nodes + 4
+        self.width() * self.nodes + self.border_cols()
     }
 
     /// The first parameter's index in x (not in the model's list).
@@ -216,14 +248,19 @@ impl<P: BifurcationProblem> DefiningSystem for CycleCurveSystem<P> {
             }
         }
         let last = (self.nodes - 1) * n;
+        let sign = self.kind.boundary_sign();
         for i in 0..n {
             g[row + i] = inner[last + i] - inner[i];
-            g[row + n + i] = v[last + i] - v[i];
+            g[row + n + i] = v[last + i] - sign * v[i];
         }
         row += 2 * n;
         g[row] = orbit.phase_integral(&inner);
-        g[row + 1] = orbit.phase_integral(&v);
-        g[row + 2] = orbit.integral_inner(&v, &v) + h * h - 1.0;
+        row += 1;
+        if self.kind.has_h() {
+            g[row] = orbit.phase_integral(&v);
+            row += 1;
+        }
+        g[row] = orbit.integral_inner(&v, &v) + h * h - 1.0;
     }
 
     fn jacobian(&self, x: &[f64], dg: &mut Matrix) {
@@ -238,6 +275,7 @@ impl<P: BifurcationProblem> DefiningSystem for CycleCurveSystem<P> {
         let t_period = inner[n * self.nodes];
         let lambda = orbit.lambda().to_vec();
         let (ct, ch, cp, cq) = (self.index_t(), self.index_h(), self.index_p(), self.index_q());
+        let has_h = ch.is_some();
         let (mut f, mut fp, mut fq) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
         let (mut a, mut dav, mut ap, mut aq) = (Matrix::zeros(n, n), Matrix::zeros(n, n), Matrix::zeros(n, n), Matrix::zeros(n, n));
         let mut row = 0;
@@ -275,24 +313,28 @@ impl<P: BifurcationProblem> DefiningSystem for CycleCurveSystem<P> {
                     dg[(rx + i, cp)] = -t_period * fp[i];
                     dg[(rx + i, cq)] = -t_period * fq[i];
                     dg[(rv + i, ct)] = -av;
-                    dg[(rv + i, ch)] = -f[i];
+                    if let Some(ch) = ch {
+                        dg[(rv + i, ch)] = -f[i];
+                    }
                     dg[(rv + i, cp)] = -t_period * apv - h * fp[i];
                     dg[(rv + i, cq)] = -t_period * aqv - h * fq[i];
                 }
                 row += 2 * n;
             }
         }
-        // Boundary conditions: x(1) = x(0), v(1) = v(0).
+        // Boundary conditions: x(1) = x(0), v(1) = +-v(0).
         let last = (self.nodes - 1) * w;
+        let sign = self.kind.boundary_sign();
         for i in 0..n {
             dg[(row + i, last + i)] += 1.0;
             dg[(row + i, i)] -= 1.0;
             dg[(row + n + i, last + n + i)] += 1.0;
-            dg[(row + n + i, n + i)] -= 1.0;
+            dg[(row + n + i, n + i)] -= sign;
         }
         row += 2 * n;
-        // The two phase rows (linear, against the reference) and the
-        // normalisation (quadratic in v and h).
+        // The phase rows (linear, against the reference; v's for a fold only)
+        // and the normalisation (quadratic in v and h).
+        let (phase_x, phase_v, norm) = (row, row + 1, row + 1 + usize::from(has_h));
         for j in 0..orbit.intervals() {
             for c in 0..orbit.collocation_points() {
                 let (lv, _, wq) = orbit.coll_coeffs(j, c);
@@ -302,15 +344,19 @@ impl<P: BifurcationProblem> DefiningSystem for CycleCurveSystem<P> {
                     let col = orbit.node_of(j, k) * w;
                     for i in 0..n {
                         if let Some(r) = &reference {
-                            dg[(row, col + i)] += wq * l * r[i];
-                            dg[(row + 1, col + n + i)] += wq * l * r[i];
+                            dg[(phase_x, col + i)] += wq * l * r[i];
+                            if has_h {
+                                dg[(phase_v, col + n + i)] += wq * l * r[i];
+                            }
                         }
-                        dg[(row + 2, col + n + i)] += 2.0 * wq * l * vv[i];
+                        dg[(norm, col + n + i)] += 2.0 * wq * l * vv[i];
                     }
                 }
             }
         }
-        dg[(row + 2, ch)] = 2.0 * h;
+        if let Some(ch) = ch {
+            dg[(norm, ch)] = 2.0 * h;
+        }
     }
 
     /// No codimension-2 points yet (M7 step 4).
@@ -345,10 +391,10 @@ impl<P: BifurcationProblem> DefiningSystem for CycleCurveSystem<P> {
         pt
     }
 
-    /// An orbit of dimension 2n (x and v per node) with four border columns.
+    /// An orbit of dimension 2n (x and v per node) with the border columns.
     fn block_shape(&self) -> Option<BlockShape> {
         let orbit = self.orbit.borrow();
-        Some(BlockShape { state_dim: self.width(), intervals: orbit.intervals(), coll_points: orbit.collocation_points(), border_cols: 4 })
+        Some(BlockShape { state_dim: self.width(), intervals: orbit.intervals(), coll_points: orbit.collocation_points(), border_cols: self.border_cols() })
     }
 
     /// The phase reference follows the curve, as on a cycle branch.
@@ -360,51 +406,79 @@ impl<P: BifurcationProblem> DefiningSystem for CycleCurveSystem<P> {
     }
 }
 
-/// Start a fold-of-cycles curve in parameters (`p`, `q`) at a fold of cycles
-/// located on a cycle branch continued in `p` (`lpc.raw_x`: node values, T,
-/// lambda_p, on the mesh `lpc.mesh`; `lpc.lambda`: every parameter). `m`
-/// must be the branch's collocation points. No re-solve: at a fold the
-/// square orbit system is singular by definition (Delphi's bug), and the
-/// located point already satisfies it. The null vector (v, h) is the orbit
-/// Jacobian's, from its smallest singular value (returned as the third value:
-/// near zero at a genuine fold), scaled to int <v,v> + h^2 = 1.
-pub fn start_fold_cycle_curve<P: BifurcationProblem>(
+/// Start a curve of `kind` in parameters (`p`, `q`) at a bifurcation of that
+/// kind located on a cycle branch continued in `p` (`at.raw_x`: node values,
+/// T, lambda_p, on the mesh `at.mesh`; `at.lambda`: every parameter). `m`
+/// must be the branch's collocation points. No re-solve: the located point
+/// already satisfies the orbit system, and at a fold that system is singular
+/// by definition (Delphi's bug was to re-solve there). The null vector is the
+/// smallest singular vector (its singular value is returned third: near zero
+/// at a genuine bifurcation) of
+///
+/// - a fold of cycles: the orbit Jacobian in (x, T), whose null vector is
+///   (v, h);
+/// - a period doubling: the same collocation rows in x alone, with the
+///   antiperiodic boundary condition v(1) + v(0) = 0 and no phase row;
+///
+/// scaled to int <v,v> + h^2 = 1.
+pub fn start_cycle_curve<P: BifurcationProblem>(
+    kind: CycleCurveKind,
     problem: P,
-    lpc: &CurvePoint,
+    at: &CurvePoint,
     p: usize,
     q: usize,
     m: usize,
 ) -> Result<(CycleCurveSystem<P>, Vec<f64>, f64), SolveStatus> {
     let n = problem.state_dim();
-    if lpc.mesh.len() < 2 {
-        return Err(SolveStatus::fail(SolveCode::InvalidInput, "fold-of-cycles curve: the located point carries no mesh (it must come from a cycle branch)"));
+    let what = kind.as_str();
+    if at.mesh.len() < 2 {
+        return Err(SolveStatus::fail(SolveCode::InvalidInput, format!("{what} curve: the located point carries no mesh (it must come from a cycle branch)")));
     }
-    let nint = lpc.mesh.len() - 1;
-    let curve = CycleCurveSystem::new(CycleCurveKind::FoldCycle, problem, &lpc.lambda, p, q, nint, m)?;
-    curve.orbit_mut().adopt_mesh(&lpc.mesh);
+    let nint = at.mesh.len() - 1;
+    let curve = CycleCurveSystem::new(kind, problem, &at.lambda, p, q, nint, m)?;
+    curve.orbit_mut().adopt_mesh(&at.mesh);
     let nodes = curve.orbit().node_count();
-    if lpc.raw_x.len() != n * nodes + 2 {
+    let nv = n * nodes;
+    if at.raw_x.len() != nv + 2 {
         return Err(SolveStatus::fail(
             SolveCode::InvalidInput,
-            format!("fold-of-cycles curve: the located point has {} unknowns, a cycle branch on this mesh has {}", lpc.raw_x.len(), n * nodes + 2),
+            format!("{what} curve: the located point has {} unknowns, a cycle branch on this mesh has {}", at.raw_x.len(), nv + 2),
         ));
     }
-    let inner = &lpc.raw_x[..n * nodes + 1];
+    let inner = &at.raw_x[..nv + 1];
     let (v, h, sigma) = {
         let mut orbit = curve.orbit_mut();
         orbit.set_reference(inner);
-        let mut jac = Matrix::zeros(n * nodes + 1, n * nodes + 1);
+        let mut jac = Matrix::zeros(nv + 1, nv + 1);
         orbit.jacobian(inner, &mut jac);
-        let (null, sigma) = null_vector(&jac)?;
-        let (mut v, mut h) = (null[..n * nodes].to_vec(), null[n * nodes]);
+        let (null, sigma) = match kind {
+            CycleCurveKind::FoldCycle => null_vector(&jac)?,
+            CycleCurveKind::PeriodDoubling => {
+                // The collocation rows' x columns, then v(1) + v(0) = 0.
+                let ncoll = nv - n;
+                let mut a = Matrix::zeros(nv, nv);
+                for r in 0..ncoll {
+                    for c in 0..nv {
+                        a[(r, c)] = jac[(r, c)];
+                    }
+                }
+                for i in 0..n {
+                    a[(ncoll + i, nv - n + i)] = 1.0;
+                    a[(ncoll + i, i)] += 1.0;
+                }
+                null_vector(&a)?
+            }
+        };
+        let mut v = null[..nv].to_vec();
+        let mut h = if kind.has_h() { null[nv] } else { 0.0 };
         let norm = (orbit.integral_inner(&v, &v) + h * h).sqrt();
         if norm == 0.0 {
-            return Err(SolveStatus::fail(SolveCode::NotConverged, "fold-of-cycles curve: the null vector came back zero"));
+            return Err(SolveStatus::fail(SolveCode::NotConverged, format!("{what} curve: the null vector came back zero")));
         }
         v.iter_mut().for_each(|e| *e /= norm);
         h /= norm;
         (v, h, sigma)
     };
-    let x0 = curve.pack(&inner[..n * nodes], inner[n * nodes], &v, h, lpc.lambda[p], lpc.lambda[q]);
+    let x0 = curve.pack(&inner[..nv], inner[nv], &v, h, at.lambda[p], at.lambda[q]);
     Ok((curve, x0, sigma))
 }

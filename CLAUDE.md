@@ -86,8 +86,8 @@ sync never breaks its implementation.
   condensation of parameters for block-structured Jacobians.
 - `src/cycle_codim2.rs` — bifurcations of cycles in two parameters (M7):
   `CycleCurveSystem` (the extended system, x and v interleaved per node so
-  condensation applies), `start_fold_cycle_curve` from a fold located on a
-  cycle branch. So far the fold of cycles only.
+  condensation applies), `start_cycle_curve` from a bifurcation located on
+  a cycle branch. So far the fold of cycles and the period doubling.
 - `src/serialise.rs` — `bifurcata/1` JSON (write, load), settings files, CSV,
   the comparator.
 - `src/run.rs` — an equilibrium run as the harness does it (both directions,
@@ -316,6 +316,17 @@ sync never breaks its implementation.
   back on an adapted mesh); the Bautin circles keep a uniform mesh, so
   that is tested on a deliberately non-uniform one. The curve does not
   adapt its own mesh (neither did Delphi's).
+- **The period-doubling curve** (M7 step 2): no h, v(1) = -v(0), no phase
+  row for v (an antiperiodic v cannot absorb the periodic x'). Rossler's PD
+  from a trajectory, then followed in (c, a): at the far end a multiplier
+  from `floquet_multipliers` (a different construction) sits at -1 to
+  1e-8. MatCont's adaptive control PD curve in (alpha, beta) is a closed
+  loop; its two printed 1:2 resonances are points on it at alpha = 0, found
+  here by Newton on the extended system plus alpha = 0 (the engine stops
+  past a bound, not on it): beta 1.6987107 and 0.67827831, periods
+  4.8418351 and 9.0583182, against MatCont's 1.698711, 0.6782783, 4.841835,
+  9.058318. The start is the located point as the engine's corrector left
+  it (orbit block 9.6e-9), not re-solved as Delphi did (5e-13).
 - **`CurveRun` bounds only its first parameter.** The catalytic oscillator's
   fold curve runs off to k -> infinity while q2 levels out, so it ends only
   at the point limit. A range for the second parameter is worth adding.

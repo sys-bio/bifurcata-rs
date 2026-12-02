@@ -13,7 +13,7 @@
 
 use bifurcata::collocation::PeriodicOrbitCurve;
 use bifurcata::continuation::{ContinuationEngine, ContinuationOptions, DefiningSystem};
-use bifurcata::cycle_codim2::{CycleCurveKind, CycleCurveSystem, start_fold_cycle_curve};
+use bifurcata::cycle_codim2::{CycleCurveKind, CycleCurveSystem, start_cycle_curve};
 use bifurcata::matrix::Matrix;
 use bifurcata::problem::{BifurcationProblem, fd_jacobian_directional_derivative};
 use bifurcata::types::{BifurcationKind, Branch, CurvePoint};
@@ -286,7 +286,7 @@ fn a_fold_curve_from_a_fold_located_on_a_cycle_branch() {
     assert_eq!(lpc.mesh.len(), 21, "the located point carries its mesh");
     assert!((lpc.lambda[0] + m2 * m2 / 4.0).abs() < 1e-6, "located at m1 = -m2^2/4 ({})", lpc.lambda[0]);
 
-    let (curve, x0, sigma) = start_fold_cycle_curve(BautinPlane { b }, lpc, 0, 1, 4).unwrap();
+    let (curve, x0, sigma) = start_cycle_curve(CycleCurveKind::FoldCycle, BautinPlane { b }, lpc, 0, 1, 4).unwrap();
     assert!(sigma < 1e-6, "the orbit Jacobian is singular there (smallest singular value {sigma:.3e})");
     let (_, _, h) = curve.unpack(&x0);
     let r_fold = (m2 / 2.0).sqrt();
@@ -365,7 +365,7 @@ fn a_start_on_a_non_uniform_mesh_keeps_its_mesh() {
     }
     raw_x.extend_from_slice(&[period, -m2 * m2 / 4.0]);
     let lpc = CurvePoint { raw_x, mesh: mesh.clone(), lambda: vec![-m2 * m2 / 4.0, m2], ..Default::default() };
-    let (curve, x0, _) = start_fold_cycle_curve(BautinPlane { b }, &lpc, 0, 1, m).unwrap();
+    let (curve, x0, _) = start_cycle_curve(CycleCurveKind::FoldCycle, BautinPlane { b }, &lpc, 0, 1, m).unwrap();
     assert_eq!(curve.orbit().mesh(), mesh.as_slice(), "the curve adopts the located point's mesh");
     let mut g = vec![0.0; curve.system_dim() - 1];
     curve.residual(&x0, &mut g);
@@ -392,4 +392,149 @@ fn the_phase_reference_follows_the_curve() {
     let held = sys.orbit().reference_derivative().unwrap().to_vec();
     let d = held.iter().zip(fresh.reference_derivative().unwrap()).map(|(p, q)| (p - q).abs()).fold(0.0, f64::max);
     assert!(d < 1e-12, "the phase reference is the last accepted orbit (max |diff| = {d:.3e})");
+}
+
+// ---- Period doubling ----
+
+/// Rossler, parameters [c, a, b] (Delphi's `TRossler`).
+struct Rossler;
+
+impl BifurcationProblem for Rossler {
+    fn state_dim(&self) -> usize {
+        3
+    }
+    fn parameter_count(&self) -> usize {
+        3
+    }
+    fn residual(&self, u: &[f64], l: &[f64], r: &mut [f64]) {
+        r[0] = -u[1] - u[2];
+        r[1] = u[0] + l[1] * u[1];
+        r[2] = l[2] + u[2] * (u[0] - l[0]);
+    }
+    fn jacobian(&self, u: &[f64], l: &[f64], j: &mut Matrix) {
+        *j = Matrix::from_row_major(3, 3, &[0.0, -1.0, -1.0, 1.0, l[1], 0.0, u[2], 0.0, u[0] - l[0]]);
+    }
+}
+
+/// Rossler's first period doubling, located on the period-1 cycle branch
+/// from a trajectory at c = 2.5 (a = b = 0.2), as Delphi's suite does.
+fn rossler_period_doubling() -> CurvePoint {
+    use bifurcata::run::{CycleRun, CycleSeed};
+    let run = CycleRun {
+        problem: &Rossler,
+        model_name: "rossler".into(),
+        model_source: "test".into(),
+        lambda0: vec![2.5, 0.2, 0.2],
+        active: 0,
+        u0: vec![1.0, 1.0, 1.0],
+        direction: 1,
+        seed: CycleSeed::Trajectory { at: None, start: Some(vec![1.0, 1.0, 1.0]), settle: 400.0, search: 60.0, step: 1e-3 },
+        intervals: 20,
+        coll_points: 4,
+        options: ContinuationOptions { parameter_min: 2.0, parameter_max: 4.0, max_step: 0.03, max_points: 400, ..ContinuationOptions::default() },
+        cycle_max_points: None,
+    }
+    .run()
+    .unwrap();
+    let pd = run.branches[0].bifurcations.iter().find(|i| i.kind == BifurcationKind::PeriodDoubling).expect("a period doubling on Rossler's cycle branch");
+    pd.point.clone()
+}
+
+#[test]
+fn a_period_doubling_located_and_then_followed() {
+    let pd = rossler_period_doubling();
+    // The published value (Delphi located 2.8324453540).
+    assert!((pd.lambda[0] - 2.8324).abs() < 1e-3, "located at c = {:.10}, against the published 2.8324", pd.lambda[0]);
+
+    let (curve, x0, sigma) = start_cycle_curve(CycleCurveKind::PeriodDoubling, Rossler, &pd, 0, 1, 4).unwrap();
+    // The antiperiodic operator is singular HERE (and its smallest singular
+    // vector is a null vector, not just the least regular direction).
+    assert!(sigma < 1e-6, "the antiperiodic operator is singular at the PD (smallest singular value {sigma:.3e})");
+    assert_eq!(curve.system_dim(), 6 * curve.orbit().node_count() + 3, "x and v per node, then T, c, a: no h");
+    // The residual BY BLOCK: the phase row carries the reference's own
+    // error (its derivative jumps at mesh points), so lumping it in sets the
+    // check to the loosest thing in it (Delphi: 5e-13 against 1.7e-5).
+    let mut g = vec![0.0; curve.system_dim() - 1];
+    curve.residual(&x0, &mut g);
+    let nodes = curve.orbit().node_count();
+    let coll_rows = 6 * (nodes - 1);
+    let orbit_part = (0..coll_rows).filter(|r| r % 6 < 3).map(|r| g[r].abs()).fold(0.0, f64::max);
+    let null_part = (0..coll_rows).filter(|r| r % 6 >= 3).map(|r| g[r].abs()).fold(0.0, f64::max);
+    let boundary = g[coll_rows..coll_rows + 6].iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let norm = g[g.len() - 1].abs();
+    // The orbit is the located point as the engine's corrector left it (to
+    // its scaled tolerance; measured 9.6e-9), not re-solved as Delphi did
+    // (5e-13): the curve's first correction finishes the job.
+    assert!(orbit_part < 1e-7, "the orbit solves its own collocation there ({orbit_part:.3e})");
+    assert!(null_part < 1e-10, "and the null vector its antiperiodic problem ({null_part:.3e}): which is what says this is a period doubling at all");
+    assert!(boundary < 1e-9 && norm < 1e-12, "periodic x, antiperiodic v, unit v ({boundary:.3e}, {norm:.3e})");
+
+    let opts = ContinuationOptions { parameter_min: 1.0, parameter_max: 6.0, initial_step: 0.01, max_step: 0.05, max_points: 26, detect_bifurcations: false, ..ContinuationOptions::default() };
+    let mut engine = ContinuationEngine::new(&curve, opts);
+    engine.initialise(&x0, 1).unwrap();
+    engine.run();
+    let last_x = engine.current_x().to_vec();
+    let branch = engine.into_branch();
+    let (first, last) = (&branch.points[0], branch.points.last().unwrap());
+    assert!(branch.points.len() > 10, "{} points, c {:.5} -> {:.5}, a {:.5} -> {:.5}", branch.points.len(), first.lambda[0], last.lambda[0], first.lambda[1], last.lambda[1]);
+    // Both parameters move (measured: c 2.8324 -> 2.9256, a 0.2 -> 0.1940 in
+    // 25 steps, the direction of Delphi's baseline curve, c up and a down).
+    assert!(last.lambda[0] - first.lambda[0] > 0.05 && first.lambda[1] - last.lambda[1] > 1e-3, "c rises and a falls along the curve (c {:.5} -> {:.5}, a {:.5} -> {:.5})", first.lambda[0], last.lambda[0], first.lambda[1], last.lambda[1]);
+
+    // THE INDEPENDENT CHECK. The curve is an antiperiodic null vector in an
+    // extended BVP; the multipliers come from the variational system with
+    // Phi(0) = I, eigen-decomposed. At the far end of the curve a multiplier
+    // computed that way sits at -1.
+    let (inner, _, _) = curve.unpack(&last_x);
+    let mut orbit = bifurcata::collocation::PeriodicOrbitSystem::new(Rossler, &[last.lambda[0], last.lambda[1], 0.2], 20, 4).unwrap();
+    orbit.adopt_mesh(curve.orbit().mesh());
+    orbit.set_reference(&inner);
+    let (mult, trivial) = bifurcata::collocation::floquet_multipliers(&orbit, &inner).unwrap();
+    let nearest = mult.iter().map(|z| ((z.re + 1.0).powi(2) + z.im * z.im).sqrt()).fold(f64::INFINITY, f64::min);
+    assert!(nearest < 1e-8, "at the far end an independently computed multiplier sits at -1 to {nearest:.3e}");
+    assert!(trivial < 1e-6, "with the trivial multiplier off by {trivial:.3e}, so the orbit is well resolved and that is worth reading");
+}
+
+#[test]
+fn the_period_doubling_jacobian_and_shape() {
+    // Central differences and a direct condensation, for the PD layout (no h,
+    // three border columns, the antiperiodic row).
+    let pd = rossler_period_doubling();
+    let (curve, x0, _) = start_cycle_curve(CycleCurveKind::PeriodDoubling, Rossler, &pd, 0, 1, 4).unwrap();
+    curve.set_auto_phase(false);
+    let x: Vec<f64> = x0.iter().enumerate().map(|(k, v)| v * (1.0 + 0.05 * ((k as f64) * 0.9).sin())).collect();
+    let dim = curve.system_dim();
+    let mut analytic = Matrix::zeros(dim - 1, dim);
+    curve.jacobian(&x, &mut analytic);
+    let (mut gp, mut gm) = (vec![0.0; dim - 1], vec![0.0; dim - 1]);
+    let mut worst: f64 = 0.0;
+    for col in 0..dim {
+        let step = 1e-6 * x[col].abs().max(1.0);
+        let (mut xp, mut xm) = (x.clone(), x.clone());
+        xp[col] += step;
+        xm[col] -= step;
+        curve.residual(&xp, &mut gp);
+        curve.residual(&xm, &mut gm);
+        for row in 0..dim - 1 {
+            let fd = (gp[row] - gm[row]) / (2.0 * step);
+            worst = worst.max((analytic[(row, col)] - fd).abs() / fd.abs().max(1.0));
+        }
+    }
+    assert!(worst < 1e-6, "every entry agrees with central differences (worst {worst:.3e})");
+    let mut a = Matrix::zeros(dim, dim);
+    for i in 0..dim - 1 {
+        for j in 0..dim {
+            a[(i, j)] = analytic[(i, j)];
+        }
+    }
+    for j in 0..dim {
+        a[(dim - 1, j)] = 1.0 / (1.0 + j as f64);
+    }
+    let shape = curve.block_shape().unwrap();
+    assert_eq!((shape.border_cols, shape.dim()), (3, dim));
+    let condensed = bifurcata::condensation::CondensedLu::factor(&a, shape).expect("condensation accepts the PD shape");
+    let rhs: Vec<f64> = (0..dim).map(|k| ((k as f64) * 0.37).sin()).collect();
+    let (xc, xd) = (condensed.solve(&rhs).unwrap(), bifurcata::linalg::Lu::new(&a).unwrap().solve(&rhs).unwrap());
+    let rel = xc.iter().zip(&xd).map(|(p, q)| (p - q).abs()).fold(0.0, f64::max) / max_abs(&xd);
+    assert!(rel < 1e-9, "the condensed solve agrees with the dense one ({rel:.3e})");
 }

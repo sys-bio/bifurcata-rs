@@ -384,3 +384,80 @@ fn the_electronic_circuit_matches_matcont() {
         cycles.declined
     );
 }
+
+/// Solve a curve's system with one more equation, x[index] = value, by
+/// Newton from `guess`: the point where the curve crosses a parameter value
+/// exactly (the engine stops past a bound, not on it).
+fn pin_on_curve(sys: &dyn bifurcata::continuation::DefiningSystem, guess: &[f64], index: usize, value: f64) -> Vec<f64> {
+    let dim = sys.system_dim();
+    let mut x = guess.to_vec();
+    let (mut g, mut dg) = (vec![0.0; dim - 1], Matrix::zeros(dim - 1, dim));
+    for _ in 0..30 {
+        sys.residual(&x, &mut g);
+        sys.jacobian(&x, &mut dg);
+        let mut a = Matrix::zeros(dim, dim);
+        let mut rhs = vec![0.0; dim];
+        for i in 0..dim - 1 {
+            for j in 0..dim {
+                a[(i, j)] = dg[(i, j)];
+            }
+            rhs[i] = -g[i];
+        }
+        a[(dim - 1, index)] = 1.0;
+        rhs[dim - 1] = value - x[index];
+        let dx = bifurcata::linalg::Lu::new(&a).unwrap().solve(&rhs).unwrap();
+        x.iter_mut().zip(&dx).for_each(|(p, d)| *p += d);
+        if dx.iter().fold(0.0f64, |m, d| m.max(d.abs())) < 1e-13 {
+            return x;
+        }
+    }
+    panic!("pinning the curve at x[{index}] = {value} did not converge");
+}
+
+#[test]
+fn the_adaptive_control_period_doubling_curve_matches_matcont() {
+    use bifurcata::continuation::{ContinuationEngine, DefiningSystem};
+    use bifurcata::cycle_codim2::{CycleCurveKind, start_cycle_curve};
+    use bifurcata::types::StepResult;
+    // Page 81: from the period doubling at alpha = 0.6303020 the PD curve in
+    // (alpha, beta), on N = 20, m = 4, is a closed loop (Figure 19) crossing
+    // alpha = 0 at two 1:2 resonances, printed as
+    //   "Resonance 1:2 (period = 4.841835e+00, parameters = 5.317604e-09, 1.698711e+00)"
+    //   "Resonance 1:2 (period = 9.058318e+00, parameters = -3.045539e-07, 6.782783e-01)"
+    // Those are points ON the curve whatever detects them: both crossings
+    // of alpha = 0 are checked here (the system is reversible, alpha -> -alpha
+    // with time reversed, so the loop is symmetric and MatCont's alpha of 5e-9
+    // and 3e-7 are 0 to its location accuracy).
+    let cycles = adaptive_control(CycleSeed::Hopf).run().unwrap();
+    let pd = nearest(&cycles, BifurcationKind::PeriodDoubling, 0.6303020, 0, "adaptive control cycles");
+    let (curve, x0, sigma) = start_cycle_curve(CycleCurveKind::PeriodDoubling, AdaptiveControl, &pd.point, 0, 1, 4).unwrap();
+    assert!(sigma < 1e-6, "a genuine period doubling ({sigma:.3e})");
+    let opts = ContinuationOptions { parameter_min: -1.5, parameter_max: 1.5, max_points: 400, detect_bifurcations: false, ..ContinuationOptions::default() };
+    let mut crossings = Vec::new();
+    for direction in [1, -1] {
+        let mut engine = ContinuationEngine::new(&curve, opts.clone());
+        engine.initialise(&x0, direction).unwrap();
+        let mut prev = engine.current_x().to_vec();
+        loop {
+            if engine.step() != StepResult::Ok {
+                panic!("direction {direction}: the curve ended before crossing alpha = 0 ({:?})", engine.branch().termination);
+            }
+            let now = engine.current_x().to_vec();
+            let ip = curve.active_parameter_index();
+            if prev[ip] * now[ip] <= 0.0 {
+                let f = prev[ip] / (prev[ip] - now[ip]);
+                let guess: Vec<f64> = prev.iter().zip(&now).map(|(a, b)| a + f * (b - a)).collect();
+                let x = pin_on_curve(&curve, &guess, ip, 0.0);
+                crossings.push((x[curve.index_q()], x[curve.index_t()]));
+                break;
+            }
+            prev = now;
+        }
+    }
+    crossings.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let (top, bottom) = (crossings[0], crossings[1]);
+    printed(top.0, 1.698711, 1e-6, "the upper 1:2 resonance's beta");
+    relative(top.1, 4.841835, 1e-6, "its period");
+    printed(bottom.0, 0.6782783, 1e-7, "the lower 1:2 resonance's beta");
+    relative(bottom.1, 9.058318, 1e-6, "its period");
+}
