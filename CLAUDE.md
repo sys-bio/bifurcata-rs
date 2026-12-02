@@ -278,7 +278,18 @@ sync never breaks its implementation.
   the fold of cycles at y = 0.0845694838 against 8.456948e-2 (within half
   the last digit), period 4.222010 against 4.222012. Past the fold the
   branch turns back below the Hopf point towards a homoclinic orbit near
-  y = 0.0729. Not checked: the normal-form coefficients of the LPC and PD
+  y = 0.0729. The electronic circuit `torBPC` (8.5.4, M7 step 0): the
+  Hopf point to the printed six decimals, l1 to 1e-5, and on the cycle
+  branch LPC, **NS** and PD in that order at nu = -0.5844928, -0.5957506,
+  -0.6146817 (ours within 5e-9 of each) with their periods to 1e-6. The
+  first Neimark-Sacker on a real model here: until then only closed forms
+  had one, and requiring four multipliers on the unit circle instead of
+  two passed every other test. MatCont's own two printings of this run
+  differ in the last digits (NS at -5.957506e-1 and -5.957504e-1);
+  ours match the first. Past MatCont's 50 points our branch runs on to
+  nu ~ -0.76, where orbits on 25 intervals are poorly resolved (trivial
+  multiplier off by up to 4e-2) and further PD/LPC pairs appear that
+  nothing checks. Not checked: the normal-form coefficients of the LPC and PD
   (Delphi computes them in Stage 5, `CycleCodim2.pas`, so they come with
   M7; MatCont's printed values are references for it: LPC -0.2334578 on
   the fast Morris-Lecar, PD -4.267675e-2 and +4.268472e-2 on the adaptive

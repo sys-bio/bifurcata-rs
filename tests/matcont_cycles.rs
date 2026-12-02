@@ -11,7 +11,10 @@
 //!   in alpha at beta = 1;
 //! - section 8.4.4 "the fast Morris-Lecar equations", pages 85-88: the
 //!   equilibrium branch in y at z = 0.1, and the cycle branch from its first
-//!   Hopf point (N = 30 intervals, m = 4 collocation points).
+//!   Hopf point (N = 30 intervals, m = 4 collocation points);
+//! - section 8.5.4 "an autonomous electronic circuit" (`torBPC`), pages
+//!   92-97: the Hopf point and the cycle branch from it, which carries a
+//!   fold of cycles, a Neimark-Sacker and a period doubling (M7 step 0).
 //!
 //! Independent targets: another tool, its own collocation and mesh. The
 //! manual prints seven significant figures for cycle bifurcations.
@@ -261,4 +264,123 @@ fn the_fast_morris_lecar_cycles_match_matcont() {
     assert!(b.points.windows(2).all(|w| w[1].period > w[0].period), "the period grows along the whole branch");
     let last = b.points.last().unwrap();
     assert!(last.period > 4.0 * lpc.point.period && last.lambda[0] < 0.0735, "towards the homoclinic orbit (period {}, y = {})", last.period, last.lambda[0]);
+}
+
+/// MatCont's `torBPC` (manual section 8.5.4, equation (80) with z' = y +
+/// epsilon): an autonomous electronic circuit. Parameters [beta, gamma, r,
+/// a3, b3, nu, epsilon].
+struct ElectronicCircuit;
+
+const NU: usize = 5;
+const CIRCUIT_P0: [f64; 7] = [0.5, -0.6, 0.6, 0.32858, 0.93358, -0.9, 0.001];
+
+impl BifurcationProblem for ElectronicCircuit {
+    fn state_dim(&self) -> usize {
+        3
+    }
+    fn parameter_count(&self) -> usize {
+        7
+    }
+    fn residual(&self, u: &[f64], p: &[f64], r: &mut [f64]) {
+        let (x, y, z) = (u[0], u[1], u[2]);
+        let (beta, gamma, rr, a3, b3, nu, eps) = (p[0], p[1], p[2], p[3], p[4], p[5], p[6]);
+        let d3 = b3 * (y - x).powi(3);
+        r[0] = (-(beta + nu) * x + beta * y - a3 * x.powi(3) + d3) / rr;
+        r[1] = beta * x - (beta + gamma) * y - z - d3;
+        r[2] = y + eps;
+    }
+    fn jacobian(&self, u: &[f64], p: &[f64], j: &mut Matrix) {
+        let (x, y) = (u[0], u[1]);
+        let (beta, gamma, rr, a3, b3, nu) = (p[0], p[1], p[2], p[3], p[4], p[5]);
+        let dd = 3.0 * b3 * (y - x).powi(2);
+        *j = Matrix::from_row_major(
+            3,
+            3,
+            &[(-(beta + nu) - 3.0 * a3 * x * x - dd) / rr, (beta + dd) / rr, 0.0, beta + dd, -(beta + gamma) - dd, -1.0, 0.0, 1.0, 0.0],
+        );
+    }
+    fn state_name(&self, i: usize) -> String {
+        ["x", "y", "z"][i].to_owned()
+    }
+    fn parameter_name(&self, k: usize) -> String {
+        ["beta", "gamma", "r", "a3", "b3", "nu", "epsilon"][k].to_owned()
+    }
+}
+
+
+#[test]
+fn the_electronic_circuit_matches_matcont() {
+    // Section 8.5.4, pages 92-97: the equilibrium branch in nu from MatCont's
+    // start, then the cycle branch from its Hopf point on N = 25 intervals
+    // with m = 4. MatCont prints this run twice (testtorBPC1, page 93, and
+    // testtorBPC2, page 95), and its own printings differ in the last digits
+    // (the NS at -5.957506e-1 and -5.957504e-1, the LPC's period 8.411855
+    // and 8.411870); ours are checked against the first.
+    let options = ContinuationOptions { parameter_min: -0.9, parameter_max: -0.5, ..ContinuationOptions::default() };
+    let u0 = vec![0.00125, -0.001, 0.00052502];
+    let equilibria = EquilibriumRun {
+        problem: &ElectronicCircuit,
+        model_name: "torBPC".into(),
+        model_source: "MatCont manual 8.5.4".into(),
+        lambda0: CIRCUIT_P0.to_vec(),
+        active: NU,
+        u0: u0.clone(),
+        direction: 1,
+        options: options.clone(),
+    }
+    .run()
+    .unwrap();
+    // "label = H, x = (0.005604 -0.001000 0.002702 -0.589286)",
+    // "First Lyapunov coefficient = -4.548985e-001".
+    let h = nearest(&equilibria, BifurcationKind::Hopf, -0.589286, NU, "the circuit's equilibria");
+    for (c, (g, m)) in [h.point.u[0], h.point.u[1], h.point.u[2], h.point.lambda[NU]].iter().zip([0.005604, -0.001, 0.002702, -0.589286]).enumerate() {
+        printed(*g, m, 1e-6, &format!("the Hopf point, component {c}"));
+    }
+    relative(h.normal_form.get("l1MatCont").unwrap(), -0.4548985, 1e-5, "the first Lyapunov coefficient");
+
+    let cycles = CycleRun {
+        problem: &ElectronicCircuit,
+        model_name: "torBPC".into(),
+        model_source: "MatCont manual 8.5.4".into(),
+        lambda0: CIRCUIT_P0.to_vec(),
+        active: NU,
+        u0,
+        direction: 0,
+        seed: CycleSeed::Hopf,
+        intervals: 25,
+        coll_points: 4,
+        options,
+        cycle_max_points: Some(200),
+    }
+    .run()
+    .unwrap();
+    // MatCont's 50 points end just past the period doubling; ours run on to
+    // nu ~ -0.76, where orbits on 25 intervals are poorly resolved and more
+    // folds and period doublings follow that MatCont did not reach. The
+    // printed part of the branch is nu > -0.65: there, exactly these three,
+    // in this order along the branch.
+    let b = &cycles.branches[0];
+    let printed_part: Vec<_> = b.bifurcations.iter().filter(|i| i.point.lambda[NU] > -0.65).collect();
+    let kinds: Vec<_> = printed_part.iter().map(|i| (i.kind, i.point.lambda[NU])).collect();
+    assert_eq!(
+        printed_part.iter().map(|i| i.kind).collect::<Vec<_>>(),
+        vec![BifurcationKind::FoldCycle, BifurcationKind::NeimarkSacker, BifurcationKind::PeriodDoubling],
+        "LPC, NS, PD along the branch: {kinds:?}"
+    );
+    // "Limit point cycle (period = 8.411855e+000, parameter = -5.844928e-001)"
+    // "Neimark-Sacker (period = 8.861103e+000, parameter = -5.957506e-001)"
+    // "Period Doubling (period = 9.256846e+000, parameter = -6.146817e-001)"
+    for (info, (nu, period)) in printed_part.iter().zip([(-0.5844928, 8.411855), (-0.5957506, 8.861103), (-0.6146817, 9.256846)]) {
+        let what = format!("the {:?}", info.kind);
+        printed(info.point.lambda[NU], nu, 5e-8, &format!("{what}'s nu"));
+        relative(info.point.period, period, 1e-6, &format!("{what}'s period"));
+    }
+    // Our first Neimark-Sacker on a model rather than a closed form: a
+    // complex pair, and nothing declined near it.
+    assert!(printed_part[1].detail.contains("complex pair"), "{}", printed_part[1].detail);
+    assert!(
+        cycles.declined.iter().all(|d| (d.parameter - (-0.5957506)).abs() > 1e-3),
+        "nothing declined at the Neimark-Sacker: {:?}",
+        cycles.declined
+    );
 }
