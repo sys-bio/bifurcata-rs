@@ -14,6 +14,15 @@ A **separate project** wraps this crate in a C API; that wrapper lives there,
 not here. Keep public results as owned plain data (no borrowed lifetimes,
 no callback-only access) so they cross that boundary easily.
 
+**`D:\Documents\Rust\libroadrunner_nitro` uses this crate too**, as a
+vendored copy (`crates/bifurcata`, see its `crates/UPSTREAM`; taken at M3,
+synced by hand). Its `BifurcationProblem` (`src/rr/bif.rs`) supplies an
+EXACT Jacobian from libroadrunner's elasticities, and no second
+derivatives. So: route derivative needs through `BifurcationProblem::
+jacobian` where possible (a difference of exact Jacobians beats a second
+difference of residuals), and give every new trait method a default, so a
+sync never breaks its implementation.
+
 ## Sources of truth
 
 - **The plan and its progress**: `docs/bifurcation-rust-plan.md` in websim
@@ -308,8 +317,11 @@ curves, Delphi `Bifurcata.CycleCodim2.pas`, `Tests.CycleCodim2`, the
 `ccyc_*` baselines), with the LPC and PD normal-form coefficients, which
 Delphi computes there; MatCont's printed values are their independent
 references (see "Against MatCont's printed cycle examples"). Then M8
-(automatic diagrams). No briefing yet: writing one, as for M4 and M6, is
-the first step. websim (M5) was a prototype: the focus is the library.
+(automatic diagrams). **Start with `docs/m7-briefing.md`**: scope, what to
+read in Delphi, the 7 test suites, the 2 `ccyc_*` baselines, new MatCont
+reference values (including the electronic circuit `torBPC`, which has a
+Neimark-Sacker), eight decisions to settle first, and an order of work.
+websim (M5) was a prototype: the focus is the library.
 
 Small M6 follow-ups, to fit in where convenient:
 
