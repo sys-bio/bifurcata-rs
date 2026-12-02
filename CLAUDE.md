@@ -195,6 +195,22 @@ no callback-only access) so they cross that boundary easily.
   catches the BT normalisation (p0's scaling and orthogonality), which the
   BT normal form makes vacuous. ZH coefficients are not computed: no
   independent value to check them against.
+- **Condensation (M6 step 5)** is in `src/condensation.rs`: `BlockShape`,
+  `CondensedLu`, and `Factorization` (condensed when a system reports a
+  `block_shape()`, dense otherwise, with a counted decline). Newton, the
+  engine's tangent and the Floquet multipliers all factor through it.
+  Exact: agrees with the dense LU to 1e-10 relative and satisfies the
+  original matrix to 1e-9 on a real Jacobian (all three shapes).
+- **Our LU is column-major on a plain buffer** (M6): same pivots, same
+  subtractions in the same order, so solutions are BIT-identical to the old
+  row-indexed version (checked on 21 dense, sparse and near-singular
+  cases); a dense 1290 x 1290 factorisation went from 5 s to 0.57 s. The
+  Levenberg-Marquardt normal equations go to faer's Cholesky
+  (`linalg::solve_spd`, LU fallback): a cycle branch's start at n = 8 on 40
+  intervals went from 53 s to 2.3 s, and the 60-point branch from 60 s to
+  9.7 s (18.5 s dense). No baseline moved. What dominates now is assembling
+  the Jacobian (17 ms there, several times a step), as Delphi found after
+  condensing; wasm has not been timed.
 - **`CurveRun` bounds only its first parameter.** The catalytic oscillator's
   fold curve runs off to k -> infinity while q2 levels out, so it ends only
   at the point limit. A range for the second parameter is worth adding.

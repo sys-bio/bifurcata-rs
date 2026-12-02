@@ -18,6 +18,7 @@
 
 use std::cell::Cell;
 
+use crate::condensation::{BlockShape, Factorization};
 use crate::linalg::{Lu, null_vector, svd_full};
 use crate::matrix::{Matrix, dot, norm2, norm_inf};
 use crate::newton::{NewtonOptions, NewtonSolver, NonlinearSystem};
@@ -67,6 +68,11 @@ pub struct ContinuationOptions {
     /// AUTO's NADAPT. Other systems ignore it.
     pub adapt_mesh_every: usize,
 
+    /// Factor a collocation Jacobian by condensation (section 7.4): exact,
+    /// falling back to the dense LU by itself when a block goes singular. On
+    /// by default; the switch exists so the two can be compared.
+    pub use_condensation: bool,
+
     pub predictor: PredictorKind,
     pub corrector: CorrectorKind,
 }
@@ -95,6 +101,7 @@ impl Default for ContinuationOptions {
             compute_normal_forms: true,
             max_tangent_angle_deg: 30.0,
             adapt_mesh_every: 3,
+            use_condensation: true,
             predictor: PredictorKind::Tangent,
             corrector: CorrectorKind::Palc,
         }
@@ -153,6 +160,13 @@ pub trait DefiningSystem {
     fn adapt(&self, _x: &[f64], _tau: &[f64]) -> Result<(Vec<f64>, Vec<f64>), String> {
         Err(String::new())
     }
+
+    /// The block shape of the PALC-augmented Jacobian [DG; tau^T], for a
+    /// collocation system (two border columns: period and parameter; the
+    /// arclength row last). `None` (the default) factors densely.
+    fn block_shape(&self) -> Option<BlockShape> {
+        None
+    }
 }
 
 impl<T: DefiningSystem + ?Sized> DefiningSystem for &T {
@@ -189,6 +203,9 @@ impl<T: DefiningSystem + ?Sized> DefiningSystem for &T {
     fn adapt(&self, x: &[f64], tau: &[f64]) -> Result<(Vec<f64>, Vec<f64>), String> {
         (**self).adapt(x, tau)
     }
+    fn block_shape(&self) -> Option<BlockShape> {
+        (**self).block_shape()
+    }
 }
 
 // ---- The augmented system -----------------------------------------------------------
@@ -222,6 +239,10 @@ impl NonlinearSystem for PalcSystem<'_> {
 
     fn jacobian(&self, x: &[f64], j: &mut Matrix) {
         *j = bordered_jacobian(self.system, x, self.tau);
+    }
+
+    fn block_shape(&self) -> Option<BlockShape> {
+        self.system.block_shape()
     }
 }
 
@@ -342,6 +363,7 @@ impl<S: DefiningSystem> ContinuationEngine<S> {
             tol_residual: options.tol_residual,
             tol_step: options.tol_step,
             use_line_search: options.use_line_search,
+            use_condensation: options.use_condensation,
             ..NewtonOptions::default()
         });
         let ds = options.initial_step;
@@ -499,7 +521,11 @@ impl<S: DefiningSystem> ContinuationEngine<S> {
     /// at folds (§5.1).
     fn compute_tangent(&self, x: &[f64], tau_ref: &[f64]) -> Result<Vec<f64>, SolveStatus> {
         let m = bordered_jacobian(self.sys(), x, tau_ref);
-        let lu = Lu::new(&m)?;
+        let shape = if self.options.use_condensation { self.system.block_shape() } else { None };
+        let (lu, _declined) = Factorization::new(&m, shape);
+        if lu.singular() {
+            return Err(SolveStatus::fail(SolveCode::SingularJacobian, "the tangent system is singular"));
+        }
         let mut e = vec![0.0; self.n];
         e[self.n - 1] = 1.0;
         let mut tau = lu.solve(&e)?;

@@ -20,6 +20,8 @@ use bifurcata::collocation::{
     GaussRule, LagrangeBasis, PeriodicOrbitCurve, PeriodicOrbitSystem, floquet_multipliers, multiplier_test_functions, seed_cycle_from_trajectory, start_cycle_at_hopf,
 };
 use bifurcata::complex::cx;
+use bifurcata::condensation::{BlockShape, CondensedLu, Factorization};
+use bifurcata::linalg::Lu;
 use bifurcata::continuation::{ContinuationEngine, ContinuationOptions, DefiningSystem};
 use bifurcata::matrix::Matrix;
 use bifurcata::test_problems::Brusselator;
@@ -761,4 +763,128 @@ fn after_a_re_mesh_the_engine_has_a_true_tangent() {
     curve.jacobian(&x, &mut dg);
     let residual = dg.mul_vec(&tau).iter().fold(0.0f64, |m, v| m.max(v.abs()));
     assert!(residual < 1e-8, "DG tau = 0 on the new mesh (max |DG tau| = {residual:.3e})");
+}
+
+// ---- Collocation: the structured factorisation ----
+
+/// Deterministic pseudo-random values in [-1, 1].
+fn pseudo_random(len: usize, seed: u64) -> Vec<f64> {
+    let mut s = seed;
+    (0..len)
+        .map(|_| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+        })
+        .collect()
+}
+
+/// Factor `a` densely and condensed, solve with `b`: (largest difference,
+/// condensed residual against the ORIGINAL matrix, size of the solution).
+/// The residual matters as well as the agreement: two solvers wrong the same
+/// way would agree, and both routes share the reduced LU.
+fn compare_factorisations(a: &Matrix, shape: BlockShape, b: &[f64]) -> (f64, f64, f64) {
+    let dense = Lu::new(a).expect("the dense LU").solve(b).unwrap();
+    let cond = CondensedLu::factor(a, shape).expect("the condensed factorisation");
+    let x = cond.solve(b).unwrap();
+    let agree = dense.iter().zip(&x).map(|(p, q)| (p - q).abs()).fold(0.0, f64::max);
+    let ax = a.mul_vec(&x);
+    let resid = ax.iter().zip(b).map(|(p, q)| (p - q).abs()).fold(0.0, f64::max);
+    (agree, resid, x.iter().fold(0.0f64, |m, v| m.max(v.abs())))
+}
+
+/// A solved van der Pol orbit at mu = 1 on 12 intervals, and its system.
+fn van_der_pol_orbit() -> (PeriodicOrbitSystem<VanDerPol>, Vec<f64>) {
+    let mut sys = PeriodicOrbitSystem::new(VanDerPol, &[1.0], 12, 4).unwrap();
+    let (mut x, _) = seed_cycle_from_trajectory(&mut sys, &[1.0], &[2.0, 0.0], 200.0, 40.0, 1e-3).unwrap();
+    solve(&sys, &mut x).expect("an orbit to take a Jacobian from");
+    (sys, x)
+}
+
+#[test]
+fn the_structured_factorisation() {
+    // The claim is narrow and absolute: condensing and solving the reduced
+    // system gives the SAME answer as a dense factorisation, differing only
+    // in the order of the arithmetic. Tested on a real Jacobian with a random
+    // right-hand side (one zero on the interior nodes would hide a wrong
+    // interior back-substitution).
+    let (sys, x) = van_der_pol_orbit();
+    // The square system: one border column, the period.
+    let shape = sys.block_shape().expect("the orbit system reports a shape");
+    assert_eq!(shape.dim(), sys.dim(), "the shape matches the matrix it builds");
+    assert_eq!(shape.border_cols, 1, "one border column, the period");
+    assert_eq!(shape.reduced_dim(), 13 * 2 + 1, "the reduced system is (nint + 1) n + 1");
+    let mut a = Matrix::zeros(sys.dim(), sys.dim());
+    sys.jacobian(&x, &mut a);
+    let (agree, resid, size) = compare_factorisations(&a, shape, &pseudo_random(sys.dim(), 20250822));
+    assert!(agree < 1e-10 * size.max(1.0), "the square system: the same answer both ways (differ by {agree:.3e} on a solution of size {size:.3e})");
+    assert!(resid < 1e-9, "and the structured answer satisfies the ORIGINAL matrix to {resid:.3e}");
+
+    // The variational system: NO border column, so every border loop in the
+    // condensation is empty - an edge that works by accident or not at all.
+    let shape0 = sys.shape(0);
+    assert_eq!(shape0.dim(), sys.dim() - 1, "the variational shape is one smaller than the orbit system");
+    let ncoll = 2 * 12 * 4;
+    let mut v = Matrix::zeros(shape0.dim(), shape0.dim());
+    for c in 0..shape0.dim() {
+        for r in 0..ncoll {
+            v[(r, c)] = a[(r, c)];
+        }
+    }
+    v[(ncoll, 0)] = 1.0;
+    v[(ncoll + 1, 1)] = 1.0;
+    let (agree, resid, size) = compare_factorisations(&v, shape0, &pseudo_random(shape0.dim(), 987654321));
+    assert!(agree < 1e-10 * size.max(1.0), "the variational system: the same answer with no border column (differ by {agree:.3e})");
+    assert!(resid < 1e-9, "satisfying the original matrix to {resid:.3e}");
+}
+
+#[test]
+fn the_continuation_shape_and_a_branch_both_ways() {
+    // Not in the Delphi suite: the continuation's shape (two border columns,
+    // period and parameter; arclength the last row), on the engine's own
+    // augmented matrix [DG; tau^T]; and a whole branch run condensed and
+    // dense, which must agree point for point.
+    let curve = PeriodicOrbitCurve::new(VanDerPol, &[1.0], 0, 12, 4).unwrap();
+    let x0 = van_der_pol_start(&curve);
+    let shape = curve.block_shape().expect("the curve reports a shape");
+    assert_eq!((shape.border_cols, shape.dim()), (2, curve.system_dim()), "two border columns, the system dimension");
+    let n = curve.system_dim();
+    let mut dg = Matrix::zeros(n - 1, n);
+    curve.jacobian(&x0, &mut dg);
+    let tau = pseudo_random(n, 7);
+    let a = Matrix::from_fn(n, n, |i, j| if i < n - 1 { dg[(i, j)] } else { tau[j] });
+    let (agree, resid, size) = compare_factorisations(&a, shape, &pseudo_random(n, 11));
+    assert!(agree < 1e-10 * size.max(1.0), "the augmented matrix: the same answer both ways (differ by {agree:.3e})");
+    assert!(resid < 1e-9, "satisfying it to {resid:.3e}");
+
+    let run = |condensed: bool| {
+        let curve = PeriodicOrbitCurve::new(VanDerPol, &[1.0], 0, 12, 4).unwrap();
+        let x0 = van_der_pol_start(&curve);
+        let opts = ContinuationOptions { parameter_min: 0.5, parameter_max: 3.0, max_points: 60, use_condensation: condensed, ..ContinuationOptions::default() };
+        let mut engine = ContinuationEngine::new(&curve, opts);
+        engine.initialise(&x0, 1).unwrap();
+        engine.run();
+        engine.into_branch()
+    };
+    let (c, d) = (run(true), run(false));
+    assert_eq!(c.points.len(), d.points.len(), "the same number of points condensed and dense");
+    let worst = c.points.iter().zip(&d.points).map(|(p, q)| (p.period - q.period).abs().max((p.lambda[0] - q.lambda[0]).abs())).fold(0.0, f64::max);
+    assert!(worst < 1e-9, "and the same points (worst difference {worst:.3e})");
+}
+
+#[test]
+fn a_singular_block_declines_to_the_dense_lu() {
+    // Not in the Delphi suite: a block whose interior columns are all zero
+    // has no pivot, so condensation declines and the dense LU takes over.
+    let (sys, x) = van_der_pol_orbit();
+    let mut a = Matrix::zeros(sys.dim(), sys.dim());
+    sys.jacobian(&x, &mut a);
+    for r in 0..8 {
+        for c in 2..8 {
+            a[(r, c)] = 0.0; // interval 0's rows, its interior node columns
+        }
+    }
+    let e = CondensedLu::factor(&a, sys.shape(1)).expect_err("a singular block is refused");
+    assert!(e.detail.contains("interval 0"), "and the reason names the interval: {}", e.detail);
+    let (f, declined) = Factorization::new(&a, Some(sys.shape(1)));
+    assert!(declined && !f.is_condensed(), "Factorization falls back to the dense LU and says it declined");
 }

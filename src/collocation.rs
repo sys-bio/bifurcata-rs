@@ -43,7 +43,8 @@ use std::cell::{Cell, RefCell};
 
 use crate::continuation::DefiningSystem;
 use crate::complex::{Complex, cx};
-use crate::linalg::{Lu, eigen, eigenvalues};
+use crate::condensation::{BlockShape, Factorization};
+use crate::linalg::{eigen, eigenvalues};
 use crate::matrix::Matrix;
 use crate::newton::{NewtonOptions, NewtonSolver, NonlinearSystem};
 use crate::problem::BifurcationProblem;
@@ -303,6 +304,13 @@ impl<P: BifurcationProblem> PeriodicOrbitSystem<P> {
         self.ref_deriv = Some(d);
     }
 
+    /// The block shape of a matrix on this mesh with `border_cols` trailing
+    /// columns: 0 for the variational system (Floquet), 1 for this square
+    /// system (the period), 2 for a continuation's (period and parameter).
+    pub fn shape(&self, border_cols: usize) -> BlockShape {
+        BlockShape { state_dim: self.n, intervals: self.nint, coll_points: self.m, border_cols }
+    }
+
     pub fn has_reference(&self) -> bool {
         self.ref_deriv.is_some()
     }
@@ -382,6 +390,10 @@ impl<P: BifurcationProblem> NonlinearSystem for PeriodicOrbitSystem<P> {
             }
         }
         r[row] = phase;
+    }
+
+    fn block_shape(&self) -> Option<BlockShape> {
+        Some(self.shape(1))
     }
 
     fn jacobian(&self, x: &[f64], jm: &mut Matrix) {
@@ -785,6 +797,10 @@ impl<P: BifurcationProblem> DefiningSystem for PeriodicOrbitCurve<P> {
         self.adapt_at(x, tau)
     }
 
+    fn block_shape(&self) -> Option<BlockShape> {
+        Some(self.orbit.borrow().shape(2))
+    }
+
     fn point_accepted(&self, x: &[f64]) {
         self.largest_amplitude.set(self.largest_amplitude.get().max(self.amplitude_of(x)));
         if self.auto_phase.get() {
@@ -870,7 +886,12 @@ pub fn floquet_multipliers<P: BifurcationProblem>(orbit: &PeriodicOrbitSystem<P>
     for i in 0..n {
         a[(ncoll + i, i)] = 1.0;
     }
-    let lu = Lu::new(&a).map_err(|e| format!("the variational system is singular; the multipliers cannot be obtained here ({})", e.detail))?;
+    // Condensed (shape 0: no border column; the n solves share it): Delphi
+    // measured a dense factorisation here at 108 ms of a 330 ms step at n = 8.
+    let (lu, _declined) = Factorization::new(&a, Some(orbit.shape(0)));
+    if lu.singular() {
+        return Err("the variational system is singular; the multipliers cannot be obtained here".to_owned());
+    }
     let mut m = Matrix::zeros(n, n);
     let mut rhs = vec![0.0; dim];
     for cj in 0..n {
