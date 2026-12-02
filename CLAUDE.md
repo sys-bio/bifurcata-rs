@@ -5,10 +5,11 @@ name `bifurcata`. https://github.com/sys-bio/bifurcata-rs
 
 ## Direction (December 2026)
 
-The focus is the crate as a **reusable library**, used by websim's web app
-and by desktop applications alike. websim's Bifurcation view was a test run
-of that (it worked) and is now low priority. Keep the API free of any one
-front end's needs; numerical functionality (M4 next) comes before app work.
+The focus is the crate as a **reusable library** for desktop and web front
+ends alike. websim's Bifurcation view was a **prototype** (it showed the
+library running in a browser) and is no longer a priority: do not spend
+effort on it. Keep the API free of any one front end's needs; numerical
+functionality comes first.
 A **separate project** wraps this crate in a C API; that wrapper lives there,
 not here. Keep public results as owned plain data (no borrowed lifetimes,
 no callback-only access) so they cross that boundary easily.
@@ -302,11 +303,19 @@ no callback-only access) so they cross that boundary easily.
 
 ## Next session
 
-**M6: periodic orbits** (Stage 4), decided December 2026 at the plan's
-Review; then M7 (cycle codim-2) and M8 (automatic diagrams). **Start with
-`docs/m6-briefing.md`**: scope, what to read in Delphi, the 12 test suites,
-the 8 `cyc_*` baselines, seven decisions to settle first, and an order of
-work. The web app (M5) stays low priority: the focus is the library.
+**M7: bifurcations of cycles in two parameters** (Stage 5: LPC, PD and NS
+curves, Delphi `Bifurcata.CycleCodim2.pas`, `Tests.CycleCodim2`, the
+`ccyc_*` baselines), with the LPC and PD normal-form coefficients, which
+Delphi computes there; MatCont's printed values are their independent
+references (see "Against MatCont's printed cycle examples"). Then M8
+(automatic diagrams). No briefing yet: writing one, as for M4 and M6, is
+the first step. websim (M5) was a prototype: the focus is the library.
+
+Small M6 follow-ups, to fit in where convenient:
+
+- **time the cycle solves in wasm** (the briefing's risk 8; never measured);
+- the **Jacobian assembly** dominates a cycle step now (17 ms at n = 8 on
+  40 intervals), not the factorisation.
 
 Small M4 follow-ups, to fit in where convenient:
 
@@ -318,8 +327,8 @@ Small M4 follow-ups, to fit in where convenient:
   plan's M4 row records why it was left out); the GH second Lyapunov
   coefficient l2 has one (MatCont's catalytic oscillator prints it).
 
-`docs/m4-briefing.md` is now history; the plan's §8 and this file are the
-record.
+`docs/m4-briefing.md` and `docs/m6-briefing.md` are now history; the
+plan's §8 and this file are the record.
 
 ## Progress
 
@@ -356,4 +365,15 @@ decimals, `c` and `(a,b)` to 3e-6. ZH normal form left out (no reference).
 Fixed on the way: fold-curve border seeding (Delphi's bootstrap), the
 Antimony Jacobian's accuracy (five-point), and branch-point crossing (the
 luck behind M3's PP2 result).
-**Next: the Review.**
+
+**M6 done** (December 2026): periodic orbits by orthogonal collocation;
+cycle branches from a Hopf point (started AT it, AUTO's way) or a
+trajectory; Floquet multipliers; LPC/PD/NS/BPC with their guards; in-loop
+mesh adaptation; condensation of parameters; `CycleRun` and `cycles`. All
+12 Delphi collocation suites ported and mutation-tested; the 8 `cyc_*`
+baselines agree (bifurcations by location, branches as curves to 1e-5);
+MatCont's adaptive control and fast Morris-Lecar examples to the printed
+digits. Fixed on the way: a slow LU (now column-major, bit-identical),
+Levenberg-Marquardt through Cholesky, and the branch-point tangent rule
+(now opt-in). Not done: wasm timing.
+**Next: M7.**

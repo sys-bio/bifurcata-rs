@@ -7,15 +7,18 @@ points and Hopf points** along the way, **classifies** them — is a Hopf point
 supercritical (a stable limit cycle is born) or subcritical? — and **switches**
 onto the other branch at a branch point. It then follows **folds and Hopf
 points in two parameters**, finding the codimension-2 points where they
-meet or degenerate. It reads biochemical models written
+meet or degenerate, and follows **branches of periodic orbits** (limit
+cycles) from a Hopf point or a simulated trajectory, with their Floquet
+multipliers and the bifurcations of cycles on them. It reads biochemical models written
 in Antimony, and because it is pure Rust it runs in the browser as well as on
 the desktop.
 
 It is a rewrite of the Delphi library **Bifurcata**, written from that
 library's specification and checked against its test suite and its stored
-results. It powers the Bifurcation tab of
-[websim](https://github.com/sys-bio/websim) — **try it at
-https://sys-bio.github.io/websim/** (Examples → Bifurcation examples, then Run).
+results. It is meant as a reusable library for desktop and web front ends
+alike; a prototype Bifurcation tab in
+[websim](https://github.com/sys-bio/websim) showed it running in the
+browser.
 
 ## What it can do now
 
@@ -71,6 +74,24 @@ https://sys-bio.github.io/websim/** (Examples → Bifurcation examples, then Run
   sign change through a pole (the fold coefficient's at a BT, l1's at a ZH) is
   declined, with the reason, rather than reported as a cusp or a Bautin
   point.
+- **Periodic orbits** (limit cycles), by orthogonal collocation (Gauss
+  points on a mesh of intervals, an integral phase condition), as AUTO and
+  MatCont do:
+  - a branch is started **at a Hopf point**, growing out of the equilibrium
+    (AUTO's start: the constant orbit there, with the predicted circle as
+    its direction), or **from a trajectory** that settles onto an attracting
+    cycle (for a degenerate Hopf point, or a cycle no Hopf point leads to);
+  - the **Floquet multipliers** of every orbit, and the **bifurcations of
+    cycles** detected and located: **folds of cycles** (LPC), **period
+    doublings** (PD), **Neimark-Sacker** points (NS, told apart from neutral
+    saddles of cycles) and **branch points of cycles** (BPC). The Hopf point
+    the branch starts from, and an orbit shrinking back onto an equilibrium,
+    are not reported as any of these;
+  - the **mesh adapts** to the orbit as it changes shape (a relaxation
+    oscillator's fast jumps get the intervals), and the linear algebra uses
+    **condensation of parameters**, so a branch of a few hundred orbits takes
+    seconds;
+  - `cycles` on the command line, `CycleRun` from Rust.
 - **Antimony models** (feature `antimony`), through websim's model layer:
   conservation laws are found automatically and the analysis runs on the
   reduced system, and conserved totals can themselves be varied (as
@@ -83,8 +104,8 @@ https://sys-bio.github.io/websim/** (Examples → Bifurcation examples, then Run
   declined, with its reason.
 - **Output** in the `bifurcata/1` JSON schema shared with the Delphi version
   (an exact round trip), CSV, and a comparator for regression testing.
-- **A console program**, `bifurcata`, with `run`, `curve`, `compare` and
-  `models`. It
+- **A console program**, `bifurcata`, with `run`, `curve`, `cycles`,
+  `compare` and `models`. It
   also warns when a model's equations conserve something its stoichiometry
   does not show, which would make every point singular.
 
@@ -96,9 +117,13 @@ https://sys-bio.github.io/websim/** (Examples → Bifurcation examples, then Run
   Lyapunov coefficient.
 - **A range for a curve's second parameter**: only the first is bounded, so a
   curve that runs off in the second ends at the point limit.
+- **Bifurcations of cycles in two parameters** (fold-of-cycles, period-
+  doubling and Neimark-Sacker curves) and the **normal-form coefficients**
+  of a fold of cycles and a period doubling: the next milestone (M7).
+- **Switching at a period doubling** onto the doubled branch, and at a
+  branch point of cycles.
 - **Starting curves from a BT or ZH point onto the homoclinic or
-  Neimark-Sacker curves**, and everything else to do with **periodic
-  orbits**: a later decision.
+  Neimark-Sacker curves**, and **automatic bifurcation diagrams** (M8).
 
 ## How well it agrees
 
@@ -123,14 +148,31 @@ https://sys-bio.github.io/websim/** (Examples → Bifurcation examples, then Run
   its two-parameter fold and Hopf curves the cusp, both Bogdanov-Takens
   points and both Bautin points, all to the six printed decimals; the cusp
   coefficient c and both BT (a, b) to 3e-6 or better. The Tyson–Novak 2001
-  cell-cycle model's two folds and three Hopf points.
+  cell-cycle model's two folds and three Hopf points. For periodic orbits,
+  the manual's adaptive control system (section 7.7): both period doublings
+  at alpha = +-0.6303020 with period 6.364071, the neutral-saddle cycle
+  between them recognised as one; and its fast Morris-Lecar equations
+  (section 8.4.4): every equilibrium point, and the fold of cycles at
+  y = 8.456948e-2 with period 4.222012, all to the printed digits.
+- **Periodic orbits against the Delphi version**: its 8 stored cycle runs
+  (Selkov, Tyson, Lorenz-84, Goodwin, the catalytic oscillator, Morris-Lecar,
+  PP2, and Rossler from a trajectory) agree in their bifurcations (Rossler's
+  period doubling at c = 2.8324454, Morris-Lecar's fold of cycles at
+  Iapp = 88.293249) and in every orbit's period along the branch, to 1e-5 of
+  the branch's extent. The branches start differently (ours at the Hopf
+  point itself), so the points are compared as curves, not one by one.
+- **Closed forms for periodic orbits**: the Hopf normal form's circles
+  (radius sqrt(mu), period 2 pi / omega) to 1e-8 along whole branches, its
+  Floquet multipliers, the Bautin normal form's fold of cycles at
+  m1 = -m2^2/4, the collocation's convergence order, and Van der Pol's
+  relaxation oscillations as the mesh adapts.
 - **Two-parameter curves against the Delphi version**: `bistable`'s fold curve
   and Lorenz-84's Hopf curve, with and without switching, agree point for
   point (to 1e-6) and in every codimension-2 point; `bistable`'s cusp also
   matches its closed form (3√3/4, 1/8) to 1e-10.
 - The Delphi test suites for Newton, continuation, the bialternate product,
   scaling, serialisation, directional derivatives, normal forms, branch
-  switching and codimension 2 are ported, and each test has been checked by breaking the code
+  switching, codimension 2 and collocation are ported, and each test has been checked by breaking the code
   on purpose and watching it fail.
 
 ## Quick start
@@ -143,6 +185,8 @@ cargo run --bin bifurcata -- run brusselator          # a built-in model
 cargo run --bin bifurcata -- models                   # list the built-in models
 cargo run --bin bifurcata -- compare out.json baseline.json
 cargo run --features antimony --bin bifurcata -- curve lorenz84.ant --param F --param2 G --type hopf --range 1:2.2 --switch
+cargo run --features antimony --bin bifurcata -- cycles selkov.ant --param v0 --range 0.02:1.2 --max-points 150
+cargo run --features antimony --bin bifurcata -- cycles rossler.ant --param c --range 2:4 --seed trajectory
 ```
 
 `run` starts from the model's steady state (or `--start v1,v2,...`) and
@@ -159,6 +203,17 @@ turns up, then follows that point in both parameters, both ways; `--range`
 bounds the first. With `--switch` it also follows the curve of the other kind
 through each zero-Hopf and Bogdanov-Takens point found. The output is the
 same schema with two active parameters.
+
+`cycles` takes the run options too. By default it continues the equilibrium
+branch until a Hopf point turns up and follows the cycles growing out of it
+(one way: a Hopf point is the end of a cycle branch). With `--seed
+trajectory` it instead integrates the model from its initial conditions (or
+`--seed trajectory:x,y,...`) onto an attracting cycle, at the model's
+parameter value or `--seed-at v`, and continues that orbit both ways
+(`--direction` applies). `--intervals n` [20] and `--coll-points m` [4] set
+the mesh; `--seed-settle`, `--seed-search` and `--seed-step` the
+integration. `--max-points` bounds the cycle branch only. Each orbit is
+written with its period and the range of each state over the cycle.
 
 Exit codes: 0 finished, 1 stopped at a parameter or state bound (normal),
 2 continuation failed, 3 no starting point, 4 model error, 5 `compare` found a
@@ -218,6 +273,30 @@ let curve = CurveRun {
 // Every point of every branch is a Hopf point (or, beyond a BT, a neutral
 // saddle); the codimension-2 points are in each branch's `bifurcations`,
 // with their normal forms (`c` at a cusp, `a` and `b` at a BT).
+```
+
+A branch of periodic orbits the same way:
+
+```rust
+use bifurcata::run::{CycleRun, CycleSeed};
+
+let cycles = CycleRun {
+    problem: &problem,
+    model_name: "selkov".into(),
+    model_source: "selkov.ant".into(),
+    u0: problem.find_steady_state(&lambda0)?, // or the trajectory's start
+    active: problem.parameter_index("v0").unwrap(),
+    lambda0,
+    direction: 0,
+    seed: CycleSeed::Hopf, // or CycleSeed::trajectory()
+    intervals: 20,
+    coll_points: 4,
+    options: ContinuationOptions { parameter_min: 0.02, parameter_max: 1.2, ..Default::default() },
+    cycle_max_points: Some(150), // the cycle branch only
+}
+.run()?;
+// Each point is an orbit: `period`, `u_min` and `u_max` per state; the
+// folds, period doublings and Neimark-Sacker points are in `bifurcations`.
 ```
 
 `CurveRun::find_seed` and `run_from` split the run in two, so a front end can
@@ -299,11 +378,14 @@ as on CI; the closed-form tests always run.
 | `derivatives` | Directional derivatives and the multilinear forms B and C, by finite differences |
 | `normal_forms` | The fold coefficient a and the first Lyapunov coefficient l1 |
 | `branch_switch` | The algebraic branching equation and the switch onto the other branch |
+| `codim2` | Fold and Hopf curves in two parameters, and the codimension-2 points on them |
+| `collocation` | Periodic orbits: the collocation system, cycle branches, Floquet multipliers, mesh adaptation, trajectory seeding |
+| `condensation` | Condensation of parameters: the block-structured factorisation behind the cycle solves |
 | `newton` | Damped Newton with line search and Levenberg–Marquardt fallback |
 | `bialternate` | The bialternate product behind the Hopf test function |
 | `linalg`, `matrix`, `bordered`, `complex` | Dense linear algebra over [faer](https://github.com/sarah-quinones/faer-rs) |
 | `serialise` | `bifurcata/1` JSON, settings files, CSV, the comparator |
-| `run`, `runspec`, `models` | A two-direction run, the `[bifurcation]` block, the built-in models |
+| `run`, `runspec`, `models` | Equilibrium, curve and cycle runs as the harness does them, the `[bifurcation]` block, the built-in models |
 | `antimony` | Antimony models through websim's model layer (feature `antimony`) |
 | `test_problems` | Problems with known answers, used by the tests |
 
@@ -317,4 +399,8 @@ The plan and its milestone table are in websim's
 | M1 | Types, complex arithmetic, dense linear algebra, bordered solver, problem trait, test problems | Done |
 | M2 | Newton, pseudo-arclength continuation, equilibria, fold/branch-point/Hopf detection, JSON output, Antimony models | Done |
 | M3 | Normal forms, branch switching | Done |
-| M4 | Codimension-2 fold and Hopf curves | Next |
+| M4 | Codimension-2 fold and Hopf curves | Done |
+| M5 | websim's Bifurcation view | Started; low priority |
+| M6 | Periodic orbits: collocation, cycle branches, Floquet multipliers, bifurcations of cycles | Done |
+| M7 | Bifurcations of cycles in two parameters | Next |
+| M8 | Automatic bifurcation diagrams | - |
