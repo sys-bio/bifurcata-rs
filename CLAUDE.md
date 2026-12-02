@@ -456,6 +456,40 @@ sync never breaks its implementation.
   steep, curved fold curve (dIapp/dgCa ~ -17, points 0.3 apart) a chord is
   7e-4 out, which first looked like a curve error and survived mesh
   refinement (it was not the mesh).
+- **The Neimark-Sacker coefficient d and the Chenciner point** (M7 step
+  8; Delphi deferred both for want of a check). Kuznetsov's formulas
+  (LC2.pdf pp. 17-21) mapped onto our [0, 1] collocation without new
+  operators: the curve's null vector is the Floquet form w (w(1) =
+  exp(i theta) w(0)) and v = exp(-i theta s) w / sqrt(T); every term of d
+  carries v's phase, so the pairings are phase-free. v* is the left null
+  vector of the real split of the theta-rotated operator (the bordered LU);
+  h11 comes from the ORBIT Jacobian, whose T column also gives a = -sigma/T
+  (no separate adjoint); h20 = exp(-2 i theta s) G from the 2-theta-rotated
+  operator. **Checked against a closed form that exercises every path**,
+  built for the purpose: the unit circle with r' = r(1 - r^2) + (p|z|^2 +
+  p2 Re z^2) r, phase speed 1 + e|z|^2, and z' = (a + iW)z - kappa|z|^2 z
+  + q(r^2 - 1)z + s(r^2 - 1) conj z. On the centre manifold r - 1 is slaved
+  (with a 2W-oscillating part from p2), giving d = [-kappa + qp +
+  s p2/(2(1 + iW))]/pi exactly: q, p test h11 and B(h11, w); p2, s test
+  h20 and B(h20, conj w) and make d complex; e makes a = 2e/T nonzero while
+  d is unchanged, so -a<u, f_x w> and i a theta/T must cancel. Ours to
+  1e-8 in every combination. **MatCont's printed NS coefficient
+  (2.674115e-3 for the circuit) does not match ours (Re d = 0.2224755,
+  83x, same sign), as for its PD coefficients**: recorded, regression
+  only. A d that vanishes because EVERY term does (Delphi's `TNSExact`:
+  decoupled, no cubic) is refused as degenerate (terms below 1e-10 of
+  2 pi/T): its round-off signs otherwise reported CH all along the curve.
+  CH is new (`BifurcationKind::Chenciner`, wire "Chenciner", "CH"),
+  declined at theta near 0 or pi (the h20 operator is singular there; R1
+  and R2 are reported instead), and located at an exact place on a
+  `kappa = W - 0.35` variant (W = 0.35 to 1e-6). Located NS points on a
+  cycle branch record d ("d", "dImaginary") and the classification.
+  Mutation-tested (12): a's own SIGN is caught only by the circuit's
+  regression value (in the closed form both a-terms flip together and still
+  cancel; the closed form pins their relation), and the CH guard at theta
+  near 0 or pi is unreached (a curve through R2 with B(w, w) nonzero shows
+  no sign change of Re d there; the test that it reports R2 and no CH is
+  kept).
 - **`CurveRun` bounds only its first parameter.** The catalytic oscillator's
   fold curve runs off to k -> infinity while q2 levels out, so it ends only
   at the point limit. A range for the second parameter is worth adding.

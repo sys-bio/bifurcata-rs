@@ -382,3 +382,25 @@ the curve m1 = -m2^2/4), and the "no PD on this branch" message. 4
 mutations, all caught; "the curve kind ignored" only by the Delphi
 baseline, so not in CI. Open: a Neimark-Sacker curve has no Delphi baseline
 (Delphi never ran one); MatCont's circuit covers it (step 3).
+
+**Step 8** (this commit). The Neimark-Sacker coefficient d and the
+Chenciner point CH (decision 1), which Delphi had deferred for want of a
+check. Kuznetsov's formulas (LC2.pdf pp. 17-21) mapped onto our
+collocation with no new operators: the curve's Floquet-form null vector,
+the left null vector of the rotated operator (bordered LU), h11 and a from
+the orbit Jacobian, h20 from the 2-theta-rotated operator. Checked against a
+closed form built for the purpose, exercising every path: a unit circle
+with radial forcing p|z|^2 + p2 Re z^2, phase speed 1 + e|z|^2, and
+z' = (a + iW)z - kappa|z|^2 z + q(r^2 - 1)z + s(r^2 - 1) conj z, whose
+centre-manifold reduction gives d = [-kappa + qp + s p2/(2(1 + iW))]/pi
+exactly; ours to 1e-8 in seven combinations (including complex d, and e
+for a nonzero a). MatCont's printed 2.674115e-3 for the circuit is 83 times
+smaller than ours (0.2224755), same sign: like its PD values, it matches no
+convention; recorded, used as a regression value only. A d that vanishes
+because every term does (Delphi's `TNSExact`) is refused as degenerate: its
+round-off signs otherwise reported CH all along the curve. CH is a new kind
+(`Chenciner`, "CH"), located at W = 0.35 to 1e-6 on a variant where it is
+exact; not reported at a 1:2 resonance. NS points on a cycle branch record
+d and the classification. 12 mutations: 11 caught (a's own sign only by the
+circuit's regression value); the CH guard at strong resonances is
+unreached. Open: R2's normal form (a, b) on a PD curve, not computed.

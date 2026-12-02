@@ -743,3 +743,42 @@ fn the_period_doubling_coefficient_is_recorded_and_classified() {
     relative(c10, cp, 1e-6, "c on 10 intervals against 20");
     relative(c40, cp, 1e-6, "c on 40 intervals against 20");
 }
+
+#[test]
+fn the_neimark_sacker_coefficient_on_the_circuit() {
+    // The circuit's Neimark-Sacker on its cycle branch carries Kuznetsov's d
+    // (M7 step 8). MatCont prints "Normal form coefficient = 2.674115e-03"
+    // for it (pages 93 and 95); ours is Re d = 0.2224755, 83 times larger,
+    // with the same sign (subcritical). As for the period-doubling
+    // coefficient, MatCont's printed value matches no convention we can
+    // derive, and ours is checked instead against closed forms that
+    // exercise every path of the formula (tests/cycle_codim2.rs), so this
+    // is a REGRESSION value, plus mesh independence.
+    let at = |nint: usize| {
+        let r = CycleRun {
+            problem: &ElectronicCircuit,
+            model_name: "torBPC".into(),
+            model_source: "MatCont manual 8.5.4".into(),
+            lambda0: CIRCUIT_P0.to_vec(),
+            active: NU,
+            u0: vec![0.00125, -0.001, 0.00052502],
+            direction: 0,
+            seed: CycleSeed::Hopf,
+            intervals: nint,
+            coll_points: 4,
+            options: ContinuationOptions { parameter_min: -0.9, parameter_max: -0.5, ..ContinuationOptions::default() },
+            cycle_max_points: Some(120),
+        }
+        .run()
+        .unwrap();
+        let ns = nearest(&r, BifurcationKind::NeimarkSacker, -0.5957506, NU, "the circuit");
+        (ns.normal_form.get("d").expect("d is recorded"), ns.normal_form.get("dImaginary").expect("and its imaginary part"), ns.classification)
+    };
+    let (d25, i25, class) = at(25);
+    relative(d25, 0.2224755184, 1e-7, "Re d on 25 intervals (regression)");
+    relative(i25, -0.8611267980, 1e-7, "Im d on 25 intervals (regression)");
+    assert_eq!(class, bifurcata::types::Classification::Subcritical, "Re d > 0: subcritical, as MatCont's sign says");
+    let (d50, i50, _) = at(50);
+    relative(d50, d25, 1e-7, "Re d on 50 intervals against 25");
+    relative(i50, i25, 1e-7, "Im d on 50 intervals against 25");
+}

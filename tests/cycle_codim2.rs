@@ -836,7 +836,7 @@ fn codimension_two_points_on_a_neimark_sacker_curve() {
     // the suite (37 ms a Newton iteration at twenty), and the exact locations
     // depend on theta, not on the mesh.
     let sys = CycleCurveSystem::new(CycleCurveKind::NeimarkSacker, NsExactPlus, &[0.0, 0.3], 0, 1, 10, 4).unwrap();
-    assert_eq!(sys.test_function_count(), 7, "four strong resonances and three collisions");
+    assert_eq!(sys.test_function_count(), 8, "four strong resonances, three collisions and the Chenciner point");
     let opts = ContinuationOptions { parameter_min: -1.0, parameter_max: 1.0, initial_step: 0.02, max_step: 0.1, max_points: 30, ..ContinuationOptions::default() };
     let mut seen = Vec::new();
     for direction in [1, -1] {
@@ -1114,4 +1114,233 @@ fn a_cycle_curve_run_from_a_hopf_point() {
     let pd = CycleCurveRun { kind: CycleCurveKind::PeriodDoubling, ..run };
     let err = pd.find_seed().unwrap_err();
     assert!(err.detail.contains("no PeriodDoubling was found on the cycle branch"), "{}", err.detail);
+}
+
+/// A Neimark-Sacker with a known coefficient, quadratic path included. In
+/// polar form for the cycle: r' = r (1 - r^2) + p |z|^2 r, phase' = 1 (the
+/// unit circle, period 2 pi), and transversally z = u + i v:
+/// z' = (a + i W) z - kappa |z|^2 z + q (r^2 - 1) z. At a = 0 the pair is on
+/// the circle at theta = 2 pi W. On the centre manifold r - 1 is slaved,
+/// r - 1 ~ (p/2)|z|^2, so the effective cubic term is (-kappa + q p)|z|^2 z
+/// and, with the eigenfunction normalised as Kuznetsov's (int_0^T |v|^2 = 1,
+/// so |z|^2 = 2 |xi|^2 / T), d = 2 (q p - kappa) / T, real. q = 0 leaves
+/// only the C term (Delphi's decoupled case); q, p nonzero exercise h11, a
+/// and B(h11, w) too. Parameters [a, W]; p, q, kappa fixed.
+#[derive(Clone, Copy)]
+struct NsCoupled {
+    p: f64,
+    q: f64,
+    kappa: f64,
+    /// Radial forcing by Re(z^2) = u^2 - v^2, and a transverse term
+    /// s (r^2 - 1) conj(z): together they make B(w, w) nonzero, so h20 and
+    /// B(h20, conj w) contribute (see `ns_coupled_exact`).
+    p2: f64,
+    s: f64,
+    /// kappa grows with W at this rate (kappa + kappa_w W), to put a
+    /// Chenciner point on the curve at an exact place.
+    kappa_w: f64,
+    /// The cycle's phase speed 1 + e |z|^2: makes Kuznetsov's a = 2e/T
+    /// nonzero without changing d (the transverse dynamics are untouched),
+    /// so the terms -a <u, f_x w> and i a theta / T must cancel exactly.
+    e: f64,
+}
+
+impl NsCoupled {
+    fn new(p: f64, q: f64, kappa: f64, p2: f64, s: f64) -> Self {
+        Self { p, q, kappa, p2, s, kappa_w: 0.0, e: 0.0 }
+    }
+}
+
+/// The exact d of `NsCoupled` at rotation rate w (T = 2 pi): on the centre
+/// manifold r - 1 is slaved, r - 1 ~ (p/2)|z|^2 + Re(p2 z^2 / (2 + 2 i w))
+/// (z turns at rate w), so the resonant cubic coefficient is
+/// c3 = -kappa + q p + s p2 / (2 (1 + i w)), and with Kuznetsov's
+/// normalisation (|z|^2 = 2 |xi|^2 / T) d = 2 c3 / T = c3 / pi.
+fn ns_coupled_exact(c: &NsCoupled, w: f64) -> (f64, f64) {
+    let den = 2.0 * (1.0 + w * w);
+    let kappa = c.kappa + c.kappa_w * w;
+    ((-kappa + c.q * c.p + c.s * c.p2 / den) / PI, (-c.s * c.p2 * w / den) / PI)
+}
+
+impl BifurcationProblem for NsCoupled {
+    fn state_dim(&self) -> usize {
+        4
+    }
+    fn parameter_count(&self) -> usize {
+        2
+    }
+    fn residual(&self, s: &[f64], l: &[f64], r: &mut [f64]) {
+        let (x, y, u, v) = (s[0], s[1], s[2], s[3]);
+        let (r2, z2) = (x * x + y * y, u * u + v * v);
+        let g = self.q * (r2 - 1.0) - (self.kappa + self.kappa_w * l[1]) * z2;
+        let forcing = self.p * z2 + self.p2 * (u * u - v * v);
+        let sz = self.s * (r2 - 1.0);
+        let speed = 1.0 + self.e * z2;
+        r[0] = x * (1.0 - r2) - speed * y + forcing * x;
+        r[1] = y * (1.0 - r2) + speed * x + forcing * y;
+        r[2] = l[0] * u - l[1] * v + (g + sz) * u;
+        r[3] = l[1] * u + l[0] * v + (g - sz) * v;
+    }
+    fn jacobian(&self, s: &[f64], l: &[f64], j: &mut Matrix) {
+        let (x, y, u, v) = (s[0], s[1], s[2], s[3]);
+        let (r2, z2) = (x * x + y * y, u * u + v * v);
+        let (p, q, k, p2, sc) = (self.p, self.q, self.kappa + self.kappa_w * l[1], self.p2, self.s);
+        let g = q * (r2 - 1.0) - k * z2;
+        let forcing = p * z2 + p2 * (u * u - v * v);
+        let sz = sc * (r2 - 1.0);
+        let (fu, fv) = (2.0 * (p + p2) * u, 2.0 * (p - p2) * v);
+        let (e, speed) = (self.e, 1.0 + self.e * z2);
+        *j = Matrix::from_row_major(
+            4,
+            4,
+            &[
+                1.0 - r2 - 2.0 * x * x + forcing,
+                -2.0 * x * y - speed,
+                fu * x - 2.0 * e * u * y,
+                fv * x - 2.0 * e * v * y,
+                -2.0 * x * y + speed,
+                1.0 - r2 - 2.0 * y * y + forcing,
+                fu * y + 2.0 * e * u * x,
+                fv * y + 2.0 * e * v * x,
+                2.0 * (q + sc) * x * u,
+                2.0 * (q + sc) * y * u,
+                l[0] + g + sz - 2.0 * k * u * u,
+                -l[1] - 2.0 * k * u * v,
+                2.0 * (q - sc) * x * v,
+                2.0 * (q - sc) * y * v,
+                l[1] - 2.0 * k * u * v,
+                l[0] + g - sz - 2.0 * k * v * v,
+            ],
+        );
+    }
+}
+
+fn ns_coupled_coefficient(problem: NsCoupled, w: f64, nint: usize) -> bifurcata::complex::Complex {
+    let sys = CycleCurveSystem::new(CycleCurveKind::NeimarkSacker, problem, &[0.0, w], 0, 1, nint, 4).unwrap();
+    let nodes = nint * 4 + 1;
+    let theta = 2.0 * PI * w;
+    let (mut orbit, mut vre, mut vim) = (vec![0.0; 4 * nodes], vec![0.0; 4 * nodes], vec![0.0; 4 * nodes]);
+    for k in 0..nodes {
+        let t = sys.orbit().node_time(k);
+        let phi = theta * t;
+        orbit[4 * k] = (2.0 * PI * t).cos();
+        orbit[4 * k + 1] = (2.0 * PI * t).sin();
+        vre[4 * k + 2] = phi.cos();
+        vre[4 * k + 3] = phi.sin();
+        vim[4 * k + 2] = phi.sin();
+        vim[4 * k + 3] = -phi.cos();
+    }
+    let x = sys.pack_complex(&orbit, 2.0 * PI, &vre, &vim, theta, (0.0, w));
+    let parts = sys.parts(&x);
+    bifurcata::cycle_codim2::neimark_sacker_coefficient(&sys.orbit(), &parts.orbit, &parts.v, &parts.v_im, parts.theta).unwrap().0
+}
+
+#[test]
+fn the_neimark_sacker_coefficient_in_closed_form() {
+    // Kuznetsov's d (step 8) against a coefficient known exactly, every path
+    // of the formula in turn: the cubic term alone (Delphi's decoupled case),
+    // h11 and B(h11, w) through the radial coupling, and h20 and B(h20, conj
+    // w) through the Re(z^2) forcing, which also makes d complex.
+    let w = 0.3;
+    for c in [
+        NsCoupled::new(0.0, 0.0, 0.4, 0.0, 0.0),
+        NsCoupled::new(0.7, 0.9, 0.4, 0.0, 0.0),
+        NsCoupled::new(0.7, -0.9, 0.4, 0.0, 0.0),
+        NsCoupled::new(0.0, 0.0, 0.4, 0.8, 0.6),
+        NsCoupled::new(0.7, 0.9, 0.4, 0.8, 0.6),
+        NsCoupled { e: 0.5, ..NsCoupled::new(0.0, 0.0, 0.4, 0.0, 0.0) },
+        NsCoupled { e: -0.7, ..NsCoupled::new(0.7, 0.9, 0.4, 0.8, 0.6) },
+    ] {
+        let d = ns_coupled_coefficient(c, w, 20);
+        let (er, ei) = ns_coupled_exact(&c, w);
+        assert!((d.re - er).abs() < 1e-8 && (d.im - ei).abs() < 1e-8, "p {} q {} p2 {} s {} e {}: d = ({:.12}, {:.12}) against the exact ({er:.12}, {ei:.12})", c.p, c.q, c.p2, c.s, c.e, d.re, d.im);
+    }
+    // A property of the orbit, not the mesh: the discretisation error falls
+    // with the mesh (5e-8 at 10 intervals, 1e-9 at 20; a coefficient paired
+    // wrongly would GROW with it, as Delphi's first fold coefficient did).
+    let c = NsCoupled::new(0.7, 0.9, 0.4, 0.8, 0.6);
+    let (er, ei) = ns_coupled_exact(&c, w);
+    let err = |d: bifurcata::complex::Complex| (d.re - er).abs().max((d.im - ei).abs());
+    let (e10, e20) = (err(ns_coupled_coefficient(c, w, 10)), err(ns_coupled_coefficient(c, w, 20)));
+    assert!(e10 < 1e-6 && e20 < e10 / 8.0, "the error falls with the mesh: {e10:.3e} at 10 intervals, {e20:.3e} at 20");
+}
+
+#[test]
+fn a_neimark_sacker_coefficient_that_vanishes_identically_is_degenerate() {
+    // Delphi's `TNSExact` has no cubic term and a decoupled transverse block:
+    // every term of d is zero, so its sign is round-off, and as a test
+    // function it reported CH all along the curve. Refused instead.
+    let sys = ns_system(20);
+    let x = exact_ns(&sys, 20, 0.3, 0.0, 1.0);
+    let parts = sys.parts(&x);
+    let err = bifurcata::cycle_codim2::neimark_sacker_coefficient(&sys.orbit(), &parts.orbit, &parts.v, &parts.v_im, parts.theta).unwrap_err();
+    assert!(err.contains("vanishes"), "{err}");
+}
+
+#[test]
+fn a_chenciner_point_on_a_neimark_sacker_curve() {
+    // kappa = W - 0.35: along the curve (a = 0, theta = 2 pi W) Re d =
+    // -(W - 0.35)/pi, so the Neimark-Sacker turns from sub- to supercritical
+    // at exactly W = 0.35 (with R3 at W = 1/3 on the way).
+    let c = NsCoupled { kappa: -0.35, kappa_w: 1.0, ..NsCoupled::new(0.0, 0.0, 0.0, 0.0, 0.0) };
+    let sys = CycleCurveSystem::new(CycleCurveKind::NeimarkSacker, c, &[0.0, 0.3], 0, 1, 10, 4).unwrap();
+    let nodes = sys.orbit().node_count();
+    let theta = 2.0 * PI * 0.3;
+    let (mut orbit, mut vre, mut vim) = (vec![0.0; 4 * nodes], vec![0.0; 4 * nodes], vec![0.0; 4 * nodes]);
+    for k in 0..nodes {
+        let t = sys.orbit().node_time(k);
+        orbit[4 * k] = (2.0 * PI * t).cos();
+        orbit[4 * k + 1] = (2.0 * PI * t).sin();
+        vre[4 * k + 2] = (theta * t).cos();
+        vre[4 * k + 3] = (theta * t).sin();
+        vim[4 * k + 2] = (theta * t).sin();
+        vim[4 * k + 3] = -(theta * t).cos();
+    }
+    let x0 = sys.pack_complex(&orbit, 2.0 * PI, &vre, &vim, theta, (0.0, 0.3));
+    let opts = ContinuationOptions { parameter_min: -1.0, parameter_max: 1.0, initial_step: 0.02, max_step: 0.05, max_points: 20, ..ContinuationOptions::default() };
+    let mut found = Vec::new();
+    for direction in [1, -1] {
+        let mut engine = ContinuationEngine::new(&sys, opts.clone());
+        engine.initialise(&x0, direction).unwrap();
+        engine.run();
+        found.extend(engine.into_branch().bifurcations.into_iter().map(|b| (b.kind, b.point.lambda[1], b.normal_form.get("d"), b.classification)));
+    }
+    let ch: Vec<_> = found.iter().filter(|f| f.0 == BifurcationKind::Chenciner).collect();
+    assert_eq!(ch.len(), 1, "one Chenciner point: {found:?}");
+    assert!((ch[0].1 - 0.35).abs() < 1e-6, "at W = 0.35 exactly ({:.10})", ch[0].1);
+    assert!(ch[0].2.is_some_and(|d| d.abs() < 1e-6), "with d near zero there: {:?}", ch[0].2);
+    assert_eq!(ch[0].3, bifurcata::types::Classification::Degenerate);
+    assert!(found.iter().any(|f| f.0 == BifurcationKind::Resonance13 && (f.1 - 1.0 / 3.0).abs() < 1e-6), "and R3 at 1/3: {found:?}");
+}
+
+#[test]
+fn no_chenciner_point_at_a_strong_resonance() {
+    // Through theta = pi (W = 0.5, a 1:2 resonance) the h20 operator is
+    // singular and Re d passes through a pole when B(w, w) is not zero (the
+    // p2, s couplings): that sign change is R2's, not a Chenciner point.
+    let c = NsCoupled::new(0.0, 0.0, 0.4, 0.8, 0.6);
+    let sys = CycleCurveSystem::new(CycleCurveKind::NeimarkSacker, c, &[0.0, 0.45], 0, 1, 10, 4).unwrap();
+    let nodes = sys.orbit().node_count();
+    let theta = 2.0 * PI * 0.45;
+    let (mut orbit, mut vre, mut vim) = (vec![0.0; 4 * nodes], vec![0.0; 4 * nodes], vec![0.0; 4 * nodes]);
+    for k in 0..nodes {
+        let t = sys.orbit().node_time(k);
+        orbit[4 * k] = (2.0 * PI * t).cos();
+        orbit[4 * k + 1] = (2.0 * PI * t).sin();
+        vre[4 * k + 2] = (theta * t).cos();
+        vre[4 * k + 3] = (theta * t).sin();
+        vim[4 * k + 2] = (theta * t).sin();
+        vim[4 * k + 3] = -(theta * t).cos();
+    }
+    let x0 = sys.pack_complex(&orbit, 2.0 * PI, &vre, &vim, theta, (0.0, 0.45));
+    let opts = ContinuationOptions { parameter_min: -1.0, parameter_max: 1.0, initial_step: 0.02, max_step: 0.1, max_points: 30, ..ContinuationOptions::default() };
+    let mut found = Vec::new();
+    for direction in [1, -1] {
+        let mut engine = ContinuationEngine::new(&sys, opts.clone());
+        engine.initialise(&x0, direction).unwrap();
+        engine.run();
+        found.extend(engine.into_branch().bifurcations.into_iter().map(|b| (b.kind, b.point.lambda[1])));
+    }
+    assert!(found.iter().any(|f| f.0 == BifurcationKind::Resonance12 && (f.1 - 0.5).abs() < 1e-6), "R2 at W = 0.5: {found:?}");
+    assert!(found.iter().all(|f| f.0 != BifurcationKind::Chenciner), "and no Chenciner point there: {found:?}");
 }

@@ -307,9 +307,16 @@ impl<P: BifurcationProblem> CycleCurveSystem<P> {
         match self.kind {
             CycleCurveKind::FoldCycle => vec![Slot::AtMinusOne, Slot::Pair, Slot::Coefficient],
             CycleCurveKind::PeriodDoubling => vec![Slot::AtPlusOne, Slot::Pair, Slot::AtMinusOne, Slot::Coefficient],
-            CycleCurveKind::NeimarkSacker => {
-                vec![Slot::Angle(0.0), Slot::Angle(PI), Slot::Angle(2.0 * PI / 3.0), Slot::Angle(PI / 2.0), Slot::AtPlusOne, Slot::AtMinusOne, Slot::Pair]
-            }
+            CycleCurveKind::NeimarkSacker => vec![
+                Slot::Angle(0.0),
+                Slot::Angle(PI),
+                Slot::Angle(2.0 * PI / 3.0),
+                Slot::Angle(PI / 2.0),
+                Slot::AtPlusOne,
+                Slot::AtMinusOne,
+                Slot::Pair,
+                Slot::Coefficient,
+            ],
         }
     }
 
@@ -319,9 +326,16 @@ impl<P: BifurcationProblem> CycleCurveSystem<P> {
         match self.kind {
             CycleCurveKind::FoldCycle => vec![K::FoldFlip, K::FoldNeimarkSacker, K::CuspCycle],
             CycleCurveKind::PeriodDoubling => vec![K::FoldFlip, K::FlipNeimarkSacker, K::Resonance12, K::GeneralisedFlip],
-            CycleCurveKind::NeimarkSacker => {
-                vec![K::Resonance11, K::Resonance12, K::Resonance13, K::Resonance14, K::FoldNeimarkSacker, K::FlipNeimarkSacker, K::DoubleNeimarkSacker]
-            }
+            CycleCurveKind::NeimarkSacker => vec![
+                K::Resonance11,
+                K::Resonance12,
+                K::Resonance13,
+                K::Resonance14,
+                K::FoldNeimarkSacker,
+                K::FlipNeimarkSacker,
+                K::DoubleNeimarkSacker,
+                K::Chenciner,
+            ],
         }
     }
 
@@ -381,7 +395,13 @@ impl<P: BifurcationProblem> CycleCurveSystem<P> {
         match self.kind {
             CycleCurveKind::FoldCycle => self.fold_cycle_coefficient(x),
             CycleCurveKind::PeriodDoubling => self.period_doubling_coefficient(x),
-            CycleCurveKind::NeimarkSacker => Err("no coefficient on a Neimark-Sacker curve (CH is not implemented)".to_owned()),
+            // Re d, whose sign is the criticality (CH where it vanishes).
+            CycleCurveKind::NeimarkSacker => {
+                self.sync_lambda(x);
+                let parts = self.parts(x);
+                let (d, overlap) = neimark_sacker_coefficient(&self.orbit.borrow(), &parts.orbit, &parts.v, &parts.v_im, parts.theta)?;
+                Ok(Coefficient { value: d.re, overlap })
+            }
         }
     }
 
@@ -726,6 +746,18 @@ impl<P: BifurcationProblem> DefiningSystem for CycleCurveSystem<P> {
             info.confidence = Confidence::Coefficient;
             info.classification = Classification::Degenerate;
             let parts = self.parts(x);
+            if self.kind == CycleCurveKind::NeimarkSacker {
+                // At theta = 0 or pi the h20 operator is singular (a strong
+                // resonance, reported as R1 or R2): Re d passes through a pole.
+                let theta = x[self.index_theta().unwrap()];
+                if theta.sin().abs() < 1e-3 {
+                    return Err(format!("CH: the coefficient changed sign at the strong resonance theta = {theta:.6} (its h20 operator is singular there), not at a zero"));
+                }
+                info.normal_form.set("d", coef.value);
+                info.normal_form.set("theta", theta);
+                info.detail = format!("Chenciner point: the real part of the Neimark-Sacker coefficient passes through zero ({:.3e} here), so the Neimark-Sacker changes between super- and subcritical", coef.value);
+                return Ok(info);
+            }
             if self.kind == CycleCurveKind::FoldCycle {
                 info.normal_form.set("a", coef.value);
                 if parts.h.abs() > 1e-8 {
@@ -1165,4 +1197,180 @@ pub fn period_doubling_normal_form<P: BifurcationProblem>(orbit: &PeriodicOrbitS
     let seed = seed_null_vector(CycleCurveKind::PeriodDoubling, orbit, inner).map_err(|e| e.detail)?;
     let t = inner[inner.len() - 1];
     Ok(period_doubling_coefficient(orbit, inner, &seed.v)?.value / (t * t))
+}
+
+/// The real split of the complex collocation operator d/ds - T f_x with the
+/// rotated boundary condition G(1) = exp(i phi) G(0), from the orbit
+/// Jacobian `jac`: unknowns (re, im), nv each; rows: collocation re, then
+/// collocation im, then the boundary condition's re and im parts.
+fn rotated_operator(jac: &Matrix, n: usize, nv: usize, phi: f64) -> Matrix {
+    let ncoll = nv - n;
+    let (cs, sn) = (phi.cos(), phi.sin());
+    let mut a = Matrix::zeros(2 * nv, 2 * nv);
+    for c in 0..nv {
+        let col = jac.col_slice(c);
+        a.col_slice_mut(c)[..ncoll].copy_from_slice(&col[..ncoll]);
+        a.col_slice_mut(nv + c)[ncoll..2 * ncoll].copy_from_slice(&col[..ncoll]);
+    }
+    let (br, bi) = (2 * ncoll, 2 * ncoll + n);
+    for i in 0..n {
+        // re(G(1)) - (cos re(G(0)) - sin im(G(0))) = 0
+        a[(br + i, nv - n + i)] = 1.0;
+        a[(br + i, i)] -= cs;
+        a[(br + i, nv + i)] += sn;
+        // im(G(1)) - (sin re(G(0)) + cos im(G(0))) = 0
+        a[(bi + i, 2 * nv - n + i)] = 1.0;
+        a[(bi + i, i)] -= sn;
+        a[(bi + i, nv + i)] -= cs;
+    }
+    a
+}
+
+/// The Neimark-Sacker normal-form coefficient d (complex) in Kuznetsov's
+/// convention (Kuznetsov, Govaerts, Doedel, Dhooge 2005; his lecture slides
+/// LC2.pdf pp. 17-21): the critical normal form
+/// d xi/dt = (i theta / T) xi + d xi |xi|^2 in physical time, the
+/// eigenfunction v periodic with
+/// v' - f_x v + (i theta/T) v = 0 and int_0^T |v|^2 = 1; Re d < 0 is
+/// supercritical (a stable torus). At an orbit `inner` with the Floquet-form
+/// null vector w = `w_re` + i `w_im` (w(1) = exp(i theta) w(0), as the curve
+/// carries it): v = exp(-i theta s) w / sqrt(T) with s = t/T, and every term
+/// of d carries v's phase, so the pairings are phase-free:
+///
+/// ```text
+/// d = [ (1/2T) <u, C(w,w,w~)> + (1/2) <u, 2 B(h11, w) + B(G, w~)> - a <u, f_x w> ] / <u, w> + i a theta / T
+/// ```
+///
+/// with u the complex left null vector of the theta-rotated operator (its
+/// adjoint), h11 from the ORBIT Jacobian (h11' - T f_x h11 - sigma f =
+/// B(w, w~), which also gives a = -sigma / T: no separate adjoint needed),
+/// and G (= exp(2 i theta s) h20) from the 2-theta-rotated operator, singular
+/// only at the strong resonances theta = 0, pi. All of h11, G and a carry the
+/// 1/T of |v|^2. Pairings over collocation rows, as for the other
+/// coefficients, so the quadrature weights cancel. Returns d and the
+/// adjoint overlap |<u, w>| / (|u| |w|).
+pub fn neimark_sacker_coefficient<P: BifurcationProblem>(orbit: &PeriodicOrbitSystem<P>, inner: &[f64], w_re: &[f64], w_im: &[f64], theta: f64) -> Result<(Complex, f64), String> {
+    let n = orbit.state_dim();
+    let nv = n * orbit.node_count();
+    let ncoll = nv - n;
+    let t_period = inner[nv];
+    let lambda = orbit.lambda().to_vec();
+    let problem = orbit.problem();
+    let k2 = 1.0 / t_period;
+    let scale = (orbit.integral_inner(w_re, w_re) + orbit.integral_inner(w_im, w_im)).sqrt();
+    if scale == 0.0 {
+        return Err("the null vector is zero".to_owned());
+    }
+    let wr: Vec<f64> = w_re.iter().map(|x| x / scale).collect();
+    let wi: Vec<f64> = w_im.iter().map(|x| x / scale).collect();
+    let mut jac = Matrix::zeros(nv + 1, nv + 1);
+    orbit.jacobian(inner, &mut jac);
+    // Per collocation point: x, w, f_x, and the Jacobian's derivatives along
+    // w's two parts (B(p, q) = (D_p J) q).
+    struct Point {
+        x: Vec<f64>,
+        wr: Vec<f64>,
+        wi: Vec<f64>,
+        a: Matrix,
+        dr: Matrix,
+        di: Matrix,
+    }
+    let mut points = Vec::with_capacity(ncoll / n);
+    for j in 0..orbit.intervals() {
+        for c in 0..orbit.collocation_points() {
+            let (x, _) = orbit.state_at(inner, j, c);
+            let (pr, _) = orbit.state_at(&wr, j, c);
+            let (pi, _) = orbit.state_at(&wi, j, c);
+            let (mut a, mut dr, mut di) = (Matrix::zeros(n, n), Matrix::zeros(n, n), Matrix::zeros(n, n));
+            problem.jacobian(&x, &lambda, &mut a);
+            problem.jacobian_directional_derivative(&x, &lambda, &pr, &mut dr);
+            problem.jacobian_directional_derivative(&x, &lambda, &pi, &mut di);
+            points.push(Point { x, wr: pr, wi: pi, a, dr, di });
+        }
+    }
+    // h11 and a, from the orbit Jacobian: rhs T k2 B(w, w~) = T k2 (B(wr,wr) + B(wi,wi)).
+    let mut rhs = vec![0.0; nv + 1];
+    for (k, pt) in points.iter().enumerate() {
+        let b1 = pt.dr.mul_vec(&pt.wr);
+        let b2 = pt.di.mul_vec(&pt.wi);
+        for i in 0..n {
+            rhs[k * n + i] = t_period * k2 * (b1[i] + b2[i]);
+        }
+    }
+    let sol = Lu::new(&jac).and_then(|lu| lu.solve(&rhs)).map_err(|e| format!("the h11 solve failed: {}", e.detail))?;
+    let h11 = &sol[..nv];
+    let a_coef = -sol[nv] / t_period;
+    // G from the 2-theta-rotated operator: rhs T k2 B(w, w) = T k2 (B(wr,wr) - B(wi,wi) + 2 i B(wr,wi)).
+    let rot2 = rotated_operator(&jac, n, nv, 2.0 * theta);
+    let mut rhs2 = vec![0.0; 2 * nv];
+    for (k, pt) in points.iter().enumerate() {
+        let (b1, b2, b3) = (pt.dr.mul_vec(&pt.wr), pt.di.mul_vec(&pt.wi), pt.dr.mul_vec(&pt.wi));
+        for i in 0..n {
+            rhs2[k * n + i] = t_period * k2 * (b1[i] - b2[i]);
+            rhs2[ncoll + k * n + i] = t_period * k2 * 2.0 * b3[i];
+        }
+    }
+    let g = Lu::new(&rot2).and_then(|lu| lu.solve(&rhs2)).map_err(|e| format!("the h20 solve failed (a strong resonance?): {}", e.detail))?;
+    let (gr, gi) = (&g[..nv], &g[nv..]);
+    // u, the adjoint: the left null vector of the theta-rotated operator.
+    let rot1 = rotated_operator(&jac, n, nv, theta);
+    let mut w_full = wr.clone();
+    w_full.extend_from_slice(&wi);
+    let mut q = vec![0.0; 2 * nv];
+    for (k, pt) in points.iter().enumerate() {
+        q[k * n..(k + 1) * n].copy_from_slice(&pt.wr);
+        q[ncoll + k * n..ncoll + (k + 1) * n].copy_from_slice(&pt.wi);
+    }
+    let u = left_null_vector(&rot1, &w_full, &q).map_err(|e| format!("the adjoint eigenfunction: {e}"))?;
+    let fd = FdDirectional::new(problem);
+    let (mut num, mut den) = (cx(0.0, 0.0), cx(0.0, 0.0));
+    let (mut uu, mut ww, mut terms) = (0.0, 0.0, 0.0);
+    let mut row = 0;
+    for j in 0..orbit.intervals() {
+        for c in 0..orbit.collocation_points() {
+            let pt = &points[row / n];
+            let (h, _) = orbit.state_at(h11, j, c);
+            let (gre, _) = orbit.state_at(gr, j, c);
+            let (gim, _) = orbit.state_at(gi, j, c);
+            // B(h11, w) = (D_wr J) h11 + i (D_wi J) h11.
+            let (bh_r, bh_i) = (pt.dr.mul_vec(&h), pt.di.mul_vec(&h));
+            // B(G, w~) = B(Gr,wr) + B(Gi,wi) + i (B(Gi,wr) - B(Gr,wi)).
+            let (g1, g2, g3, g4) = (pt.dr.mul_vec(&gre), pt.di.mul_vec(&gim), pt.dr.mul_vec(&gim), pt.di.mul_vec(&gre));
+            let (aw_r, aw_i) = (pt.a.mul_vec(&pt.wr), pt.a.mul_vec(&pt.wi));
+            let wc: Vec<Complex> = pt.wr.iter().zip(&pt.wi).map(|(r, i)| cx(*r, *i)).collect();
+            let wb: Vec<Complex> = wc.iter().map(|z| z.conjugate()).collect();
+            let cww = fd.c_complex(&pt.x, &lambda, &wc, &wc, &wb);
+            for i in 0..n {
+                let x = cww[i].scale(0.5 * k2) + cx(bh_r[i], bh_i[i]) + cx(g1[i] + g2[i], g3[i] - g4[i]).scale(0.5) - cx(aw_r[i], aw_i[i]).scale(a_coef);
+                let uc = cx(u[row + i], u[ncoll + row + i]).conjugate();
+                num += uc * x;
+                terms += (uc * x).modulus();
+                den += uc * wc[i];
+                uu += u[row + i] * u[row + i] + u[ncoll + row + i] * u[ncoll + row + i];
+                ww += wc[i].modulus_squared();
+            }
+            row += n;
+        }
+    }
+    if den.modulus() < 1e-12 {
+        return Err(format!("the adjoint is nearly orthogonal to the eigenfunction ({:.3e}): the Neimark-Sacker is degenerate here", den.modulus()));
+    }
+    // A coefficient that vanishes because EVERY term does (a decoupled
+    // transverse block with no cubic part, Delphi's `TNSExact`) is not a
+    // Chenciner point: its round-off signs would report CH all along the
+    // curve. Measured against the cycle's angular frequency 2 pi / T, the
+    // scale d is measured in.
+    let magnitude = terms / den.modulus() + (a_coef * theta / t_period).abs();
+    if magnitude < 1e-10 * 2.0 * std::f64::consts::PI / t_period {
+        return Err(format!("every term of the Neimark-Sacker coefficient vanishes ({magnitude:.3e}): degenerate, d = 0 identically"));
+    }
+    let d = num / den + cx(0.0, a_coef * theta / t_period);
+    Ok((d, den.modulus() / (uu * ww).sqrt()))
+}
+
+/// The Neimark-Sacker coefficient at a Neimark-Sacker located on a cycle
+/// branch (the null vector seeded there).
+pub fn neimark_sacker_normal_form<P: BifurcationProblem>(orbit: &PeriodicOrbitSystem<P>, inner: &[f64]) -> Result<Complex, String> {
+    let seed = seed_null_vector(CycleCurveKind::NeimarkSacker, orbit, inner).map_err(|e| e.detail)?;
+    Ok(neimark_sacker_coefficient(orbit, inner, &seed.v, &seed.v_im, seed.theta)?.0)
 }

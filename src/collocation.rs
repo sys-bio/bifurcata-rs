@@ -820,6 +820,13 @@ impl<P: BifurcationProblem> DefiningSystem for PeriodicOrbitCurve<P> {
                     return Err(format!("the Neimark-Sacker function vanished but only {on_circle} complex multipliers are on the unit circle; a real pair mu, 1/mu does this too and is not a bifurcation"));
                 }
                 info.kind = BifurcationKind::NeimarkSacker;
+                // Kuznetsov's d: Re d < 0 supercritical (a stable torus).
+                self.sync_lambda(x);
+                if let Ok(d) = crate::cycle_codim2::neimark_sacker_normal_form(&self.orbit.borrow(), self.inner(x)) {
+                    info.normal_form.set("d", d.re);
+                    info.normal_form.set("dImaginary", d.im);
+                    info.classification = if d.re < 0.0 { crate::types::Classification::Supercritical } else { crate::types::Classification::Subcritical };
+                }
                 info.detail = "Neimark-Sacker: a complex pair of multipliers crosses the unit circle, so an invariant torus is born".to_owned();
             }
             TF_BPC => {

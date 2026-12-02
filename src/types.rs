@@ -152,10 +152,13 @@ pub enum BifurcationKind {
     FlipNeimarkSacker,
     /// NSNS
     DoubleNeimarkSacker,
+    /// CH, the Chenciner point: the real part of the Neimark-Sacker
+    /// coefficient d vanishes (M7; not in Delphi, which deferred it).
+    Chenciner,
 }
 
 impl BifurcationKind {
-    pub const ALL: [BifurcationKind; 24] = [
+    pub const ALL: [BifurcationKind; 25] = [
         BifurcationKind::None,
         BifurcationKind::Fold,
         BifurcationKind::BranchPoint,
@@ -180,6 +183,7 @@ impl BifurcationKind {
         BifurcationKind::FoldNeimarkSacker,
         BifurcationKind::FlipNeimarkSacker,
         BifurcationKind::DoubleNeimarkSacker,
+        BifurcationKind::Chenciner,
     ];
 
     /// The wire name.
@@ -209,6 +213,7 @@ impl BifurcationKind {
             BifurcationKind::FoldNeimarkSacker => "FoldNeimarkSacker",
             BifurcationKind::FlipNeimarkSacker => "FlipNeimarkSacker",
             BifurcationKind::DoubleNeimarkSacker => "DoubleNeimarkSacker",
+            BifurcationKind::Chenciner => "Chenciner",
         }
     }
 
@@ -248,6 +253,7 @@ impl BifurcationKind {
             BifurcationKind::FoldNeimarkSacker => "LPNS",
             BifurcationKind::FlipNeimarkSacker => "PDNS",
             BifurcationKind::DoubleNeimarkSacker => "NSNS",
+            BifurcationKind::Chenciner => "CH",
         }
     }
 }
