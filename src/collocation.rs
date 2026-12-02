@@ -802,8 +802,12 @@ impl<P: BifurcationProblem> DefiningSystem for PeriodicOrbitCurve<P> {
     }
 
     fn point_accepted(&self, x: &[f64]) {
-        self.largest_amplitude.set(self.largest_amplitude.get().max(self.amplitude_of(x)));
-        if self.auto_phase.get() {
+        let amplitude = self.amplitude_of(x);
+        self.largest_amplitude.set(self.largest_amplitude.get().max(amplitude));
+        // A constant orbit (a branch started AT its Hopf point) has a zero
+        // derivative, so it cannot serve as a phase reference: keep the one
+        // there is (the predicted circle) until the orbit has a size.
+        if self.auto_phase.get() && amplitude > 0.0 {
             self.orbit.borrow_mut().set_reference(self.inner(x));
         }
     }
@@ -1289,4 +1293,45 @@ pub fn seed_cycle_from_trajectory<P: BifurcationProblem>(
     x[n * orbit.node_count()] = period;
     orbit.set_reference(&x);
     Ok((x, period))
+}
+
+/// A cycle branch's start: the curve, the starting point x0 and the
+/// initial tangent, for `ContinuationEngine::initialise_with_tangent`.
+pub type CycleStart<P> = (PeriodicOrbitCurve<P>, Vec<f64>, Vec<f64>);
+
+/// Start a cycle branch AT a located Hopf point, AUTO's way: the constant
+/// orbit at the Hopf (its equilibrium, period 2 pi / omega, the Hopf's
+/// parameter), which satisfies the equations exactly, with the predicted
+/// circle's shape as the initial tangent (zero period and parameter
+/// components) and as the phase reference. Pass both to
+/// `ContinuationEngine::initialise_with_tangent`. The first step's arclength
+/// hyperplane gives every constant orbit a zero component along the tangent,
+/// so the corrector cannot fall onto the trivial family, which a corrected
+/// circle (`start_cycle_at_hopf`) can (see `initialise_with_tangent`). Either
+/// orientation of the tangent grows the same cycle (half a period apart), so
+/// there is one branch, not two.
+pub fn start_cycle_branch_at_hopf<P: BifurcationProblem>(
+    problem: P,
+    hopf: &CurvePoint,
+    active: usize,
+    nint: usize,
+    m: usize,
+) -> Result<CycleStart<P>, SolveStatus> {
+    // The predicted circle at unit amplitude: its shape is the tangent.
+    let (curve, circle) = start_cycle_at_hopf(problem, hopf, active, 1.0, nint, m)?;
+    let n = curve.state_dim();
+    let nodes = curve.orbit().node_count();
+    let mut x0 = circle.clone();
+    for k in 0..nodes {
+        x0[k * n..(k + 1) * n].copy_from_slice(&hopf.u);
+    }
+    // The circle is the uncorrected predictor, at the Hopf's period and
+    // parameter, so the difference has no period or parameter component.
+    let tau: Vec<f64> = circle.iter().zip(&x0).map(|(c, e)| c - e).collect();
+    // The branch starts here: orbits this small are the Hopf itself. Unit
+    // amplitude gave the circle; record a small nominal one for the origin
+    // guard (a hundredth of the state at the Hopf, as the harness's predictor).
+    let nominal = (0.01 * hopf.u.iter().fold(0.0f64, |m, v| m.max(v.abs()))).max(1e-4);
+    curve.start_amplitude.set(2.0 * nominal);
+    Ok((curve, x0, tau))
 }

@@ -161,6 +161,20 @@ pub trait DefiningSystem {
         Err(String::new())
     }
 
+    /// Whether the engine may apply its branch-point tangent rule
+    /// (`tangent_through_branch_point`) to this system. Default false: the
+    /// rule is for equilibrium branches crossing at simple branch points,
+    /// where it was designed and tested. On a cycle branch near its Hopf
+    /// point the small orbit sits beside the family of constant solutions,
+    /// DG has a second small singular value and the early tangents turn
+    /// sharply, so the rule fired with no branch being crossed and sent the
+    /// corrector the wrong way (Tyson's cycles stalled after 14 points; with
+    /// the rule off they run 150 at two Newton iterations a step, as in
+    /// Delphi). Found in M6 step 6.
+    fn branch_point_tangent_rule(&self) -> bool {
+        false
+    }
+
     /// The block shape of the PALC-augmented Jacobian [DG; tau^T], for a
     /// collocation system (two border columns: period and parameter; the
     /// arclength row last). `None` (the default) factors densely.
@@ -205,6 +219,9 @@ impl<T: DefiningSystem + ?Sized> DefiningSystem for &T {
     }
     fn block_shape(&self) -> Option<BlockShape> {
         (**self).block_shape()
+    }
+    fn branch_point_tangent_rule(&self) -> bool {
+        (**self).branch_point_tangent_rule()
     }
 }
 
@@ -540,7 +557,8 @@ impl<S: DefiningSystem> ContinuationEngine<S> {
         // at PP2's crossing the turn was 29.6 degrees, just inside the 30
         // degree acceptance limit, and 48 degrees.
         let turn = dot(&tau, tau_ref).clamp(-1.0, 1.0).acos().to_degrees();
-        if lu.reciprocal_condition() < BRANCH_POINT_RCOND
+        if self.system.branch_point_tangent_rule()
+            && lu.reciprocal_condition() < BRANCH_POINT_RCOND
             && turn > self.options.max_tangent_angle_deg / 3.0
             && let Some(through) = self.tangent_through_branch_point(&m, tau_ref)
         {
@@ -775,6 +793,40 @@ impl<S: DefiningSystem> ContinuationEngine<S> {
                 return Err(e);
             }
         };
+        self.start_at(x, tau);
+        Ok(())
+    }
+
+    /// Start at `x0`, which must already lie on the curve, with a KNOWN
+    /// tangent `tau0` (normalised here): no correction and no null-vector
+    /// tangent. For a start where both of those are unreliable. A cycle branch
+    /// grown from a Hopf point is the case: there a small cycle sits beside
+    /// the family of constant orbits, DG has two small singular values, the
+    /// null-vector tangent can be the constant family's (pure period), and the
+    /// least-squares correction of a predicted circle can land beside it -
+    /// the catalytic oscillator's branch then never left its first point.
+    /// Started AT the Hopf point (the constant orbit, exactly on the curve)
+    /// with the predicted orbit's shape as the tangent, the first arclength
+    /// hyperplane excludes every constant orbit (AUTO's start).
+    pub fn initialise_with_tangent(&mut self, x0: &[f64], tau0: &[f64]) -> Result<(), SolveStatus> {
+        if x0.len() != self.n || tau0.len() != self.n {
+            let status = SolveStatus::fail(SolveCode::InvalidInput, format!("initialise: x0 and tau0 have lengths {} and {}, the system dimension is {}", x0.len(), tau0.len(), self.n));
+            self.last_status = status.clone();
+            return Err(status);
+        }
+        let mut tau = tau0.to_vec();
+        if normalise(&mut tau) == 0.0 {
+            let status = SolveStatus::fail(SolveCode::InvalidInput, "initialise: the given tangent is zero");
+            self.last_status = status.clone();
+            return Err(status);
+        }
+        self.start_at(x0.to_vec(), tau);
+        Ok(())
+    }
+
+    /// Adopt a starting point and tangent: scaling, step, test functions and
+    /// the first recorded point.
+    fn start_at(&mut self, x: Vec<f64>, tau: Vec<f64>) {
         self.set_typical_from_jacobian(&x);
 
         self.x = x;
@@ -794,7 +846,6 @@ impl<S: DefiningSystem> ContinuationEngine<S> {
         if self.record_point(0.0, 0) {
             self.terminate(TerminationReason::UserAborted, "");
         }
-        Ok(())
     }
 
     fn terminate(&mut self, reason: TerminationReason, detail: &str) {

@@ -4,6 +4,8 @@
 
 use crate::branch_switch::BranchSwitcher;
 use crate::codim2::{FoldCurveSystem, HopfCurveSystem, can_switch_at, start_fold_curve_at, start_hopf_curve_at};
+use crate::collocation::{PeriodicOrbitCurve, seed_cycle_from_trajectory, start_cycle_branch_at_hopf};
+use crate::newton::{NewtonOptions, NewtonSolver};
 use crate::continuation::{ContinuationEngine, ContinuationOptions, Declined, DefiningSystem};
 use crate::equilibrium::EquilibriumCurve;
 use crate::problem::BifurcationProblem;
@@ -270,30 +272,9 @@ impl<'a> CurveRun<'a> {
     /// first parameter: the + direction first, then the -. `Err` when there
     /// is none in range, which is a "no starting point" failure.
     pub fn find_seed(&self) -> Result<BifurcationInfo, SolveStatus> {
-        let p = self.problem;
-        let want = self.kind.seed_kind();
-        let curve = EquilibriumCurve::new(p, &self.lambda0, self.active, &self.options)?;
-        let x0 = curve.pack(&self.u0, self.lambda0[self.active]);
-        for dir in [1, -1] {
-            let mut engine = ContinuationEngine::new(&curve, self.options.clone());
-            if engine.initialise(&x0, dir).is_err() {
-                continue;
-            }
-            engine.run();
-            if let Some(b) = engine.into_branch().bifurcations.into_iter().find(|b| b.kind == want) {
-                return Ok(b);
-            }
-        }
-        Err(SolveStatus::fail(
-            SolveCode::InvalidInput,
-            format!(
-                "no {} was found on the equilibrium branch in {} over [{}, {}], so there is nothing to continue in two parameters",
-                want.as_str(),
-                p.parameter_name(self.active),
-                self.options.parameter_min,
-                self.options.parameter_max
-            ),
-        ))
+        find_first_on_branch(self.problem, &self.lambda0, self.active, &self.u0, &self.options, self.kind.seed_kind()).map_err(|e| {
+            SolveStatus::fail(e.code, format!("{}, so there is nothing to continue in two parameters", e.detail))
+        })
     }
 
     /// Seed, then the curve in each requested direction, then (with
@@ -388,4 +369,207 @@ impl<'a> CurveRun<'a> {
 
 fn meta_state_names(p: &dyn BifurcationProblem) -> Vec<String> {
     (0..p.state_dim()).map(|i| p.state_name(i)).collect()
+}
+
+// ---- Cycle branches (section 7) --------------------------------------------------
+
+/// How a [`CycleRun`] gets its first cycle.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CycleSeed {
+    /// Grow a small orbit out of the first Hopf point on the equilibrium
+    /// branch through `u0` (the default route).
+    Hopf,
+    /// Integrate onto an attracting cycle (fixed-step RK4) at `at` (default:
+    /// the active parameter's value in `lambda0`), from `start` (default: the
+    /// run's `u0`, which for a model should be its initial condition, not its
+    /// steady state: an integration from an equilibrium stays there). For a
+    /// degenerate Hopf (van der Pol) or a cycle with no Hopf to grow from
+    /// (Rossler). Stable cycles only.
+    Trajectory { at: Option<f64>, start: Option<Vec<f64>>, settle: f64, search: f64, step: f64 },
+}
+
+impl CycleSeed {
+    /// Delphi's harness defaults: 400 time units of transient, 60 to find a
+    /// period, a step of 1e-3.
+    pub fn trajectory() -> Self {
+        CycleSeed::Trajectory { at: None, start: None, settle: 400.0, search: 60.0, step: 1e-3 }
+    }
+}
+
+/// A cycle branch as the harness's `cycles` command does it. From a Hopf
+/// point there is one branch: a Hopf point is the END of a cycle branch, and
+/// it is started there, at the constant orbit with the predicted circle as
+/// its tangent (AUTO's way, not Delphi's corrected circle with a growth probe
+/// for the direction: that start could land beside the family of constant
+/// orbits, and the catalytic oscillator's branch then never moved). From a
+/// trajectory the seed is in the MIDDLE of a branch, and `direction`
+/// means what it does for an equilibrium run (0: both).
+///
+/// Each direction gets a fresh system: in-loop re-meshing and the moving
+/// phase reference make a curve unusable for a second run (Delphi measured
+/// a second direction on Rossler landing nowhere near the seed).
+///
+/// `options` bound the Hopf search and the branch alike, except `max_points`:
+/// `cycle_max_points` (if given) applies to the cycle branch only - a limit
+/// small enough to keep a baseline short makes the Hopf search give up
+/// (Delphi: 120 on Selkov reported "no Hopf was found").
+pub struct CycleRun<'a> {
+    pub problem: &'a dyn BifurcationProblem,
+    pub model_name: String,
+    pub model_source: String,
+    pub lambda0: Vec<f64>,
+    pub active: usize,
+    /// The equilibrium at `lambda0` (Hopf route), or the trajectory's start.
+    pub u0: Vec<f64>,
+    pub direction: i32,
+    pub seed: CycleSeed,
+    /// Mesh intervals and collocation points per interval (Delphi: 20, 4).
+    pub intervals: usize,
+    pub coll_points: usize,
+    pub options: ContinuationOptions,
+    pub cycle_max_points: Option<usize>,
+}
+
+impl<'a> CycleRun<'a> {
+    /// A fresh curve, its starting x, and (from a Hopf point) the known
+    /// initial tangent.
+    #[allow(clippy::type_complexity)]
+    fn seeded(&self) -> Result<(PeriodicOrbitCurve<&'a dyn BifurcationProblem>, Vec<f64>, Option<Vec<f64>>), SolveStatus> {
+        match &self.seed {
+            CycleSeed::Hopf => {
+                let hopf = find_first_on_branch(self.problem, &self.lambda0, self.active, &self.u0, &self.options, BifurcationKind::Hopf)?;
+                // AUTO's start: the constant orbit AT the Hopf point, with the
+                // predicted circle as the tangent (see start_cycle_branch_at_hopf
+                // and ContinuationEngine::initialise_with_tangent for why not
+                // Delphi's corrected circle).
+                let (curve, x0, tau) = start_cycle_branch_at_hopf(self.problem, &hopf.point, self.active, self.intervals, self.coll_points)
+                    .map_err(|e| SolveStatus::fail(e.code, format!("the cycle predictor failed: {}", e.detail)))?;
+                Ok((curve, x0, Some(tau)))
+            }
+            CycleSeed::Trajectory { at, start, settle, search, step } => {
+                let mut lambda = self.lambda0.clone();
+                if let Some(v) = at {
+                    lambda[self.active] = *v;
+                }
+                let start = start.clone().unwrap_or_else(|| self.u0.clone());
+                let curve = PeriodicOrbitCurve::new(self.problem, &lambda, self.active, self.intervals, self.coll_points)?;
+                let (mut x, _) = seed_cycle_from_trajectory(&mut curve.orbit_mut(), &lambda, &start, *settle, *search, *step)
+                    .map_err(|e| SolveStatus::fail(SolveCode::NotConverged, format!("the trajectory seed failed: {e}")))?;
+                // The sampled trajectory is not a collocation solution: solve it
+                // onto one first, or the first corrector starts from the
+                // sampling error.
+                NewtonSolver::new(NewtonOptions::default())
+                    .solve(&*curve.orbit(), &mut x)
+                    .map_err(|e| SolveStatus::fail(e.code, format!("the sampled orbit would not solve onto the collocation mesh: {}", e.detail)))?;
+                x.push(lambda[self.active]);
+                Ok((curve, x, None))
+            }
+        }
+    }
+
+    pub fn run(&self) -> Result<RunResult, SolveStatus> {
+        let p = self.problem;
+        let mut options = self.options.clone();
+        if let Some(m) = self.cycle_max_points {
+            options.max_points = m;
+        }
+        let parameter_names: Vec<String> = (0..p.parameter_count()).map(|k| p.parameter_name(k)).collect();
+        let declined = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        // One direction traced to completion.
+        let trace = |dir: i32, id: usize| -> Result<Option<Branch>, SolveStatus> {
+            let (curve, x0, tau) = self.seeded()?;
+            let mut engine = ContinuationEngine::with_branch(&curve, options.clone(), Branch::new(id));
+            let sink = std::rc::Rc::clone(&declined);
+            engine.on_declined(move |x| sink.borrow_mut().push(x.clone()));
+            let started = match &tau {
+                Some(tau) => engine.initialise_with_tangent(&x0, tau),
+                None => engine.initialise(&x0, dir),
+            };
+            if started.is_err() {
+                return Ok(None);
+            }
+            engine.run();
+            let mut branch = engine.into_branch();
+            branch.state_names = (0..p.state_dim()).map(|i| p.state_name(i)).collect();
+            branch.parameter_names = parameter_names.clone();
+            Ok(Some(branch))
+        };
+
+        let mut branches = Vec::new();
+        let mut used_dir = 1;
+        match self.seed {
+            CycleSeed::Hopf => {
+                // A Hopf point is the END of a cycle branch, and the known
+                // tangent points into it: one branch.
+                if let Some(b) = trace(1, 0)? {
+                    branches.push(b);
+                }
+            }
+            CycleSeed::Trajectory { .. } => {
+                let dirs: Vec<i32> = if self.direction == 0 { vec![1, -1] } else { vec![self.direction.signum()] };
+                for (d, &dir) in dirs.iter().enumerate() {
+                    if let Some(b) = trace(dir, d)? {
+                        branches.push(b);
+                        used_dir = dir;
+                    }
+                }
+            }
+        }
+        if branches.is_empty() {
+            return Err(SolveStatus::fail(SolveCode::NotConverged, "the cycle branch would not start in either direction"));
+        }
+
+        let mut meta = RunMetadata {
+            model_name: self.model_name.clone(),
+            model_source: self.model_source.clone(),
+            state_names: (0..p.state_dim()).map(|i| p.state_name(i)).collect(),
+            independent_count: p.state_dim(),
+            active_parameter_names: vec![p.parameter_name(self.active)],
+            active_parameter_indices: vec![self.active],
+            range_lo: options.parameter_min,
+            range_hi: options.parameter_max,
+            direction: if branches.len() > 1 { 0 } else { used_dir },
+            exit_code: EXIT_OK,
+            message: String::new(),
+        };
+        for b in &branches {
+            summarise_direction(&mut meta, b, used_dir, options.max_points);
+        }
+        let declined = declined.borrow().clone();
+        Ok(RunResult { branches, meta, declined, switch_failures: Vec::new() })
+    }
+}
+
+/// The first bifurcation of `kind` on the equilibrium branch through `u0` in
+/// parameter `active`: the + direction first, then the -.
+pub fn find_first_on_branch(
+    problem: &dyn BifurcationProblem,
+    lambda0: &[f64],
+    active: usize,
+    u0: &[f64],
+    options: &ContinuationOptions,
+    kind: BifurcationKind,
+) -> Result<BifurcationInfo, SolveStatus> {
+    let curve = EquilibriumCurve::new(problem, lambda0, active, options)?;
+    let x0 = curve.pack(u0, lambda0[active]);
+    for dir in [1, -1] {
+        let mut engine = ContinuationEngine::new(&curve, options.clone());
+        if engine.initialise(&x0, dir).is_err() {
+            continue;
+        }
+        engine.run();
+        if let Some(b) = engine.into_branch().bifurcations.into_iter().find(|b| b.kind == kind) {
+            return Ok(b);
+        }
+    }
+    Err(SolveStatus::fail(
+        SolveCode::InvalidInput,
+        format!(
+            "no {} was found on the equilibrium branch in {} over [{}, {}]",
+            kind.as_str(),
+            problem.parameter_name(active),
+            options.parameter_min,
+            options.parameter_max
+        ),
+    ))
 }

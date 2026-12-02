@@ -7,6 +7,9 @@
 //!               [-o out.json] [--quiet] [--switch]
 //! bifurcata curve <model | file.ant> --param P --param2 Q [--type fold|hopf]
 //!               [--range lo:hi] [...the run options...] [--switch]
+//! bifurcata cycles <model | file.ant> [--param P] [--range lo:hi] [...the run options...]
+//!               [--intervals n] [--coll-points m] [--seed hopf | trajectory[:x,y,...]]
+//!               [--seed-at v] [--seed-settle t] [--seed-search t] [--seed-step h]
 //! bifurcata compare <out.json> <baseline.json> [--tol 1e-6] [--locations-only]
 //! bifurcata models
 //! ```
@@ -30,6 +33,8 @@ fn usage() -> ExitCode {
         "usage:\n  bifurcata run <model> [--param P] [--range lo:hi] [--direction +|-|both] [--start v1,v2,...]\n                \
          [--settings file] [--max-points n] [--detect|--no-detect] [--no-spectrum] [--format json|csv] [-o file] [--quiet] [--switch]\n  \
          bifurcata curve <model> --param P --param2 Q [--type fold|hopf] [--range lo:hi] [...the run options...] [--switch]\n  \
+         bifurcata cycles <model> [--param P] [--range lo:hi] [...the run options...] [--intervals n] [--coll-points m]\n                 \
+         [--seed hopf|trajectory[:x,y,...]] [--seed-at v] [--seed-settle t] [--seed-search t] [--seed-step h]\n  \
          bifurcata compare <out.json> <baseline.json> [--tol 1e-6] [--locations-only]\n  bifurcata models"
     );
     ExitCode::from(EXIT_USAGE as u8)
@@ -44,6 +49,7 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("run") => run_command(&args[1..]),
         Some("curve") => curve_command(&args[1..]),
+        Some("cycles") => cycles_command(&args[1..]),
         Some("compare") => compare_command(&args[1..]),
         Some("models") => {
             for m in &BUILTIN_MODELS {
@@ -113,6 +119,9 @@ struct ResolvedModel {
     spec: RunSpec,
     /// The starting equilibrium at given parameter values.
     start: StartPoint,
+    /// The model's own initial conditions (an Antimony model's; a built-in
+    /// has none), where a trajectory seed starts integrating.
+    initial: Option<Vec<f64>>,
 }
 
 fn resolve_model(spec: &str) -> Result<ResolvedModel, String> {
@@ -131,6 +140,7 @@ fn resolve_model(spec: &str) -> Result<ResolvedModel, String> {
             default_range: Some(info.default_range),
             spec: RunSpec::default(),
             start: Box::new(move |lambda| builtin_start_point(name, lambda).ok_or_else(|| format!("no analytic starting point for \"{name}\""))),
+            initial: None,
         });
     }
     antimony_model(spec)
@@ -142,6 +152,7 @@ fn antimony_model(path: &str) -> Result<ResolvedModel, String> {
     let text = read(path)?;
     let problem = AntimonyProblem::parse(&text).map_err(|e| format!("{path}: {e}"))?;
     let lambda0 = problem.parameter_values();
+    let initial = Some(problem.initial_state());
     let solver = AntimonyProblem::parse(&text)?;
     let name = std::path::Path::new(path).file_stem().map_or_else(|| path.to_owned(), |s| s.to_string_lossy().into_owned());
     let spec = RunSpec::parse(&text);
@@ -154,6 +165,7 @@ fn antimony_model(path: &str) -> Result<ResolvedModel, String> {
         default_range: spec.range,
         spec,
         start: Box::new(move |lambda| solver.find_steady_state(lambda)),
+        initial,
     })
 }
 
@@ -162,6 +174,7 @@ fn antimony_model(path: &str) -> Result<ResolvedModel, String> {
     Err(format!("{path}: reading Antimony needs bifurcata built with the `antimony` feature"))
 }
 
+#[derive(Clone)]
 struct RunArgs {
     model: String,
     param: Option<String>,
@@ -179,6 +192,12 @@ struct RunArgs {
     /// `curve` only: the second parameter, and fold or Hopf.
     param2: Option<String>,
     curve_type: Option<String>,
+    /// `cycles` only: the mesh, and how to reach the first cycle.
+    intervals: usize,
+    coll_points: usize,
+    seed: CycleSeed,
+    /// Set when any of the `cycles`-only options is given.
+    cycle_options: bool,
 }
 
 fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
@@ -198,13 +217,28 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
         switch: false,
         param2: None,
         curve_type: None,
+        intervals: 20,
+        coll_points: 4,
+        seed: CycleSeed::Hopf,
+        cycle_options: false,
     };
+    // The trajectory settings, kept apart until the route is known.
+    let (mut seed_at, mut seed_start, mut trajectory) = (None, None, false);
+    let mut seed_times = match CycleSeed::trajectory() {
+        CycleSeed::Trajectory { settle, search, step, .. } => (settle, search, step),
+        CycleSeed::Hopf => unreachable!(),
+    };
+    let default_times = seed_times;
+    let number = |v: String, what: &str| -> Result<f64, String> { v.trim().parse().map_err(|_| format!("{what} expects a number")) };
     let mut i = 0;
     let value = |i: &mut usize, what: &str| -> Result<String, String> {
         *i += 1;
         args.get(*i).cloned().ok_or_else(|| format!("{what} needs a value"))
     };
     while i < args.len() {
+        if args[i].starts_with("--seed") || args[i] == "--intervals" || args[i] == "--coll-points" {
+            a.cycle_options = true;
+        }
         match args[i].as_str() {
             "--param" => a.param = Some(value(&mut i, "--param")?),
             "--param2" => a.param2 = Some(value(&mut i, "--param2")?),
@@ -235,11 +269,40 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
             "-o" => a.out = Some(value(&mut i, "-o")?),
             "--quiet" => a.quiet = true,
             "--switch" => a.switch = true,
+            "--intervals" => a.intervals = value(&mut i, "--intervals")?.parse().map_err(|_| "--intervals: bad number")?,
+            "--coll-points" => a.coll_points = value(&mut i, "--coll-points")?.parse().map_err(|_| "--coll-points: bad number")?,
+            "--seed" => {
+                let v = value(&mut i, "--seed")?;
+                match v.split_once(':') {
+                    _ if v.eq_ignore_ascii_case("hopf") => trajectory = false,
+                    _ if v.eq_ignore_ascii_case("trajectory") => trajectory = true,
+                    Some((t, values)) if t.eq_ignore_ascii_case("trajectory") => {
+                        trajectory = true;
+                        seed_start = Some(
+                            values
+                                .split(',')
+                                .map(|s| s.trim().parse::<f64>().map_err(|_| format!("--seed trajectory:<values> - \"{}\" is not a number", s.trim())))
+                                .collect::<Result<Vec<_>, _>>()?,
+                        );
+                    }
+                    _ => return Err("--seed expects hopf, trajectory, or trajectory:<x,y,...>".to_owned()),
+                }
+            }
+            "--seed-at" => seed_at = Some(number(value(&mut i, "--seed-at")?, "--seed-at")?),
+            "--seed-settle" => seed_times.0 = number(value(&mut i, "--seed-settle")?, "--seed-settle")?,
+            "--seed-search" => seed_times.1 = number(value(&mut i, "--seed-search")?, "--seed-search")?,
+            "--seed-step" => seed_times.2 = number(value(&mut i, "--seed-step")?, "--seed-step")?,
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
             s if a.model.is_empty() => a.model = s.to_owned(),
             s => return Err(format!("unexpected argument {s}")),
         }
         i += 1;
+    }
+    if trajectory {
+        let (settle, search, step) = seed_times;
+        a.seed = CycleSeed::Trajectory { at: seed_at, start: seed_start, settle, search, step };
+    } else if seed_at.is_some() || seed_start.is_some() || seed_times != default_times {
+        return Err("--seed-at, --seed-settle, --seed-search and --seed-step apply to a trajectory seed only (--seed trajectory)".to_owned());
     }
     if a.model.is_empty() {
         return Err("no model given".to_owned());
@@ -346,6 +409,10 @@ fn parameter_index(problem: &dyn BifurcationProblem, name: &str) -> Option<usize
 
 fn run_command(args: &[String]) -> ExitCode {
     let a = match parse_run_args(args) {
+        Ok(a) if a.cycle_options => {
+            eprintln!("--intervals, --coll-points and the --seed options belong to `cycles`");
+            return usage();
+        }
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}");
@@ -378,6 +445,10 @@ fn run_command(args: &[String]) -> ExitCode {
 
 fn curve_command(args: &[String]) -> ExitCode {
     let a = match parse_run_args(args) {
+        Ok(a) if a.cycle_options => {
+            eprintln!("--intervals, --coll-points and the --seed options belong to `cycles`");
+            return usage();
+        }
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}");
@@ -440,6 +511,72 @@ fn curve_command(args: &[String]) -> ExitCode {
         }
     };
     emit(&a, &p, &result, Some((second, param2)), &format!(" {} curve,", kind.as_str()))
+}
+
+fn cycles_command(args: &[String]) -> ExitCode {
+    let a = match parse_run_args(args) {
+        Ok(a) if a.switch || a.param2.is_some() || a.curve_type.is_some() => {
+            eprintln!("--switch, --param2 and --type do not apply to `cycles`");
+            return usage();
+        }
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            return usage();
+        }
+    };
+    // --max-points bounds the cycle branch only: the Hopf search keeps the
+    // model's own limit (or the default), as in Delphi, where a limit small
+    // enough to keep a baseline short made the search miss the Hopf.
+    let mut p = match prepare(&RunArgs { max_points: None, ..a.clone() }) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    let mut seed = a.seed.clone();
+    if let CycleSeed::Trajectory { start, .. } = &mut seed {
+        let n = p.model.problem.state_dim();
+        match start {
+            Some(u) if u.len() != n => {
+                eprintln!("--seed trajectory:<values> expects {n} comma-separated values for this model, not {}", u.len());
+                return exit(EXIT_NO_START);
+            }
+            Some(_) => {}
+            // The model's own initial conditions, NOT the steady state: an
+            // integration started at an equilibrium stays there.
+            None => match &p.model.initial {
+                Some(u) => *start = Some(u.clone()),
+                None => {
+                    eprintln!("a built-in model carries no initial condition to integrate from, so the starting point must be given: --seed trajectory:<x,y,...>");
+                    return exit(EXIT_NO_START);
+                }
+            },
+        }
+    }
+    let run = CycleRun {
+        problem: p.model.problem.as_ref(),
+        model_name: p.model.name.clone(),
+        model_source: p.model.source.clone(),
+        lambda0: p.lambda0.clone(),
+        active: p.active,
+        u0: p.u0.clone(),
+        direction: a.direction,
+        seed,
+        intervals: a.intervals,
+        coll_points: a.coll_points,
+        options: p.options.clone(),
+        cycle_max_points: a.max_points,
+    };
+    let result = match run.run() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{}", e.detail);
+            return exit(EXIT_NO_START);
+        }
+    };
+    if let Some(n) = a.max_points {
+        p.options.max_points = n;
+    }
+    emit(&a, &p, &result, None, " cycle branch,")
 }
 
 /// Write the run (JSON or CSV, to a file or stdout), then a human-readable

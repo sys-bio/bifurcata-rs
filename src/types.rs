@@ -404,6 +404,12 @@ impl NormalForm {
         }
     }
 
+    /// Remove a coefficient; its value, if it was there.
+    pub fn remove(&mut self, name: &str) -> Option<f64> {
+        let k = self.entries.iter().position(|(n, _)| n == name)?;
+        Some(self.entries.remove(k).1)
+    }
+
     pub fn get(&self, name: &str) -> Option<f64> {
         self.entries.iter().find(|(n, _)| n == name).map(|(_, v)| *v)
     }

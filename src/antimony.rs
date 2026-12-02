@@ -73,6 +73,13 @@ impl AntimonyProblem {
         (params, &lambda[self.slots.len()..])
     }
 
+    /// The model's declared initial condition, reduced to the independent
+    /// species: where a trajectory seed integrates from (NOT the steady
+    /// state - an integration started at an equilibrium stays there).
+    pub fn initial_state(&self) -> Vec<f64> {
+        self.model.conservation().reduce(&self.model.initial_state())
+    }
+
     /// A steady state at `lambda` by websim's solver (Newton, then integration
     /// to an attractor and polishing), from the model's initial values with the
     /// totals `lambda` sets. Returns the independent species.

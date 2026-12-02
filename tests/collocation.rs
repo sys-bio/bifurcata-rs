@@ -18,6 +18,7 @@
 
 use bifurcata::collocation::{
     GaussRule, LagrangeBasis, PeriodicOrbitCurve, PeriodicOrbitSystem, floquet_multipliers, multiplier_test_functions, seed_cycle_from_trajectory, start_cycle_at_hopf,
+    start_cycle_branch_at_hopf,
 };
 use bifurcata::complex::cx;
 use bifurcata::condensation::{BlockShape, CondensedLu, Factorization};
@@ -887,4 +888,125 @@ fn a_singular_block_declines_to_the_dense_lu() {
     assert!(e.detail.contains("interval 0"), "and the reason names the interval: {}", e.detail);
     let (f, declined) = Factorization::new(&a, Some(sys.shape(1)));
     assert!(declined && !f.is_condensed(), "Factorization falls back to the dense LU and says it declined");
+}
+
+// ---- Starting at the Hopf point itself (M6 step 6) ----
+
+/// The largest departure of a branch from the normal form's cycle family:
+/// |x^2 + y^2 - mu| at the first node, and |period - 2 pi / omega|.
+fn off_the_normal_form(branch: &bifurcata::types::Branch) -> (f64, f64) {
+    let t = 2.0 * std::f64::consts::PI / OMEGA;
+    let (mut radius, mut period) = (0.0f64, 0.0f64);
+    for p in &branch.points {
+        radius = radius.max((p.u[0] * p.u[0] + p.u[1] * p.u[1] - p.lambda[0]).abs());
+        period = period.max((p.period - t).abs());
+    }
+    (radius, period)
+}
+
+#[test]
+fn a_cycle_branch_started_at_its_hopf_point() {
+    // AUTO's start: the constant orbit AT the Hopf point (it satisfies the
+    // equations exactly), with the predicted circle's shape as the tangent.
+    // On the normal form every cycle is known (r^2 = mu, T = 2 pi / omega),
+    // so the whole branch is checked, and its first point must be the Hopf.
+    let hopf = CurvePoint { u: vec![0.0, 0.0], lambda: vec![0.0, OMEGA], ..Default::default() };
+    let opts = ContinuationOptions { parameter_min: -0.5, parameter_max: 0.5, max_points: 80, ..ContinuationOptions::default() };
+    for sign in [1.0, -1.0] {
+        let (curve, x0, tau) = start_cycle_branch_at_hopf(HopfCircle, &hopf, 0, 20, 4).unwrap();
+        let nodes = curve.orbit().node_count();
+        assert!(x0[..2 * nodes].iter().all(|v| *v == 0.0), "x0 is the constant orbit at the equilibrium");
+        close(x0[2 * nodes], 2.0 * std::f64::consts::PI / OMEGA, 1e-12, "x0's period is 2 pi / omega");
+        close(x0[2 * nodes + 1], 0.0, 0.0, "x0's parameter is the Hopf's");
+        assert!(tau[2 * nodes] == 0.0 && tau[2 * nodes + 1] == 0.0, "the tangent is pure shape: no period or parameter component");
+        let shape = tau[..2 * nodes].iter().map(|v| v * v).sum::<f64>().sqrt();
+        assert!(shape > 1.0, "and the shape is the circle's ({shape:.3e})");
+        let tau: Vec<f64> = tau.iter().map(|v| sign * v).collect();
+        let mut engine = ContinuationEngine::new(&curve, opts.clone());
+        engine.initialise_with_tangent(&x0, &tau).expect("started at the Hopf point");
+        engine.run();
+        let branch = engine.into_branch();
+        let what = format!("tangent orientation {sign}");
+        assert!(branch.points.len() >= 40, "{what}: {} points, {:?}", branch.points.len(), branch.termination);
+        close(branch.points[0].lambda[0], 0.0, 0.0, &format!("{what}: the first point is the Hopf point"));
+        // Either orientation grows the same cycles (half a period apart), into
+        // mu > 0, where they exist; none after the first is a constant orbit.
+        assert!(branch.points[1..].iter().all(|p| p.lambda[0] > 0.0), "{what}: the branch heads into mu > 0");
+        let last = branch.points.last().unwrap();
+        assert!(last.lambda[0] > 0.2, "{what}: and gets somewhere (mu = {})", last.lambda[0]);
+        let (radius, period) = off_the_normal_form(&branch);
+        assert!(radius < 1e-8, "{what}: every point has r^2 = mu (worst {radius:.3e})");
+        assert!(period < 1e-8, "{what}: and period 2 pi / omega (worst {period:.3e})");
+        let iterations = branch.points[1..].iter().map(|p| p.newton_iterations).max().unwrap();
+        assert!(iterations <= 3, "{what}: the corrector converges at once from this start ({iterations} iterations)");
+        let kinds: Vec<_> = branch.bifurcations.iter().map(|b| (b.kind, b.point.lambda[0])).collect();
+        assert!(kinds.is_empty(), "{what}: nothing reported at the Hopf origin: {kinds:?}");
+    }
+}
+
+#[test]
+fn initialise_with_tangent_checks_its_input() {
+    let hopf = CurvePoint { u: vec![0.0, 0.0], lambda: vec![0.0, OMEGA], ..Default::default() };
+    let (curve, x0, tau) = start_cycle_branch_at_hopf(HopfCircle, &hopf, 0, 10, 3).unwrap();
+    let mut engine = ContinuationEngine::new(&curve, ContinuationOptions::default());
+    assert!(engine.initialise_with_tangent(&x0[1..], &tau).is_err(), "x0 of the wrong length");
+    assert!(engine.initialise_with_tangent(&x0, &tau[1..]).is_err(), "a tangent of the wrong length");
+    assert!(engine.initialise_with_tangent(&x0, &vec![0.0; tau.len()]).is_err(), "a zero tangent");
+    engine.initialise_with_tangent(&x0, &tau).expect("the right input");
+    let t = engine.current_tangent();
+    close(t.iter().map(|v| v * v).sum::<f64>().sqrt(), 1.0, 1e-14, "the tangent is normalised");
+    assert_eq!(engine.current_x(), x0.as_slice(), "and the start is x0 as given, uncorrected");
+}
+
+#[test]
+fn a_cycle_run_by_both_routes() {
+    use bifurcata::run::{CycleRun, CycleSeed};
+    // The harness's cycle run on the normal form, where every cycle is known.
+    let problem = HopfCircle;
+    let options = ContinuationOptions { parameter_min: -0.5, parameter_max: 0.5, max_points: 300, ..ContinuationOptions::default() };
+    let run = |direction: i32, seed: CycleSeed| {
+        CycleRun {
+            problem: &problem,
+            model_name: "hopf".into(),
+            model_source: "test".into(),
+            lambda0: vec![-0.3, OMEGA],
+            active: 0,
+            u0: vec![0.0, 0.0],
+            direction,
+            seed,
+            intervals: 20,
+            coll_points: 4,
+            options: options.clone(),
+            cycle_max_points: Some(60),
+        }
+        .run()
+        .unwrap()
+    };
+    // 1. From the Hopf point on the equilibrium branch through the origin at
+    //    mu = -0.3: one branch, starting at mu = 0, into mu > 0.
+    let r = run(0, CycleSeed::Hopf);
+    assert_eq!(r.branches.len(), 1, "a Hopf point is the END of a cycle branch: traced one way");
+    let b = &r.branches[0];
+    assert_eq!(b.points.len(), 60, "cycle_max_points bounds the cycle branch ({:?})", b.termination);
+    assert!(b.points[0].lambda[0].abs() < 1e-6, "it starts at the Hopf point (mu = {:.3e})", b.points[0].lambda[0]);
+    assert!(b.points.last().unwrap().lambda[0] > 0.1, "and grows into mu > 0");
+    let (radius, period) = off_the_normal_form(b);
+    assert!(radius < 1e-6 && period < 1e-8, "on the normal form's cycles (r^2 - mu {radius:.3e}, period {period:.3e})");
+    assert_eq!(b.state_names, vec!["u0".to_owned(), "u1".to_owned()]);
+    assert_eq!(r.meta.active_parameter_names, vec!["p0".to_owned()]);
+    // 2. From a trajectory at mu = 0.25 (an attracting circle of radius 0.5),
+    //    started off it: the seed is mid-branch, so both ways by default.
+    let seed = CycleSeed::Trajectory { at: Some(0.25), start: Some(vec![0.1, 0.0]), settle: 40.0, search: 10.0, step: 1e-3 };
+    let r = run(0, seed.clone());
+    assert_eq!(r.branches.len(), 2, "a trajectory seed is traced both ways");
+    let ends: Vec<f64> = r.branches.iter().map(|b| b.points.last().unwrap().lambda[0]).collect();
+    assert!((ends[0] - 0.25) * (ends[1] - 0.25) < 0.0, "one each way from mu = 0.25: {ends:?}");
+    for b in &r.branches {
+        close(b.points[0].lambda[0], 0.25, 1e-12, "each starts at the seed's parameter");
+        let (radius, period) = off_the_normal_form(b);
+        assert!(radius < 1e-6 && period < 1e-8, "on the normal form's cycles (r^2 - mu {radius:.3e}, period {period:.3e})");
+    }
+    let one_way = run(-1, seed);
+    assert_eq!(one_way.branches.len(), 1, "a direction given is honoured");
+    assert!(one_way.branches[0].points.last().unwrap().lambda[0] < 0.25, "the - direction lowers mu");
 }

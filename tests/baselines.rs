@@ -263,3 +263,181 @@ fn codim2_models_match_the_delphi_baselines() {
     }
     assert!(failures.is_empty(), "codim-2 mismatches against the Delphi baselines:\n{}", failures.join("\n"));
 }
+
+/// The cycle baselines (`bifurcata cycles`, Delphi `regen.bat`'s `:cycles`,
+/// `:cyclesn`, `:cycstart` and `:cycseed` calls): a branch of periodic
+/// orbits grown from the first Hopf point on the equilibrium branch, or for
+/// Rossler (no Hopf point on its branch) from a trajectory, both ways.
+/// `--max-points` bounds the cycle branch only; the Hopf search runs with
+/// the model's own block or the default limit, as Delphi's harness does.
+#[cfg(feature = "antimony")]
+#[test]
+fn cycle_models_match_the_delphi_baselines() {
+    use bifurcata::antimony::AntimonyProblem;
+    use bifurcata::run::{CycleRun, CycleSeed};
+    use bifurcata::runspec::RunSpec;
+
+    let Some(dir) = baselines_dir() else { return };
+    let models = dir.parent().unwrap().join("GUIApp").join("Win64").join("Debug").join("models");
+    let mut report = Vec::new();
+    let mut failures = 0;
+    for (file, start, trajectory) in [
+        ("cyc_selkov.json", None, false),
+        ("cyc_tyson.json", None, false),
+        ("cyc_lorenz84.json", None, false),
+        ("cyc_goodwin.json", None, false),
+        ("cyc_MatCont_Manual_815_Chemical_Oscil.json", None, false),
+        ("cyc_morris_lecar.json", None, false),
+        ("cyc_pp2.json", Some(vec![0.33333333333333, 2.0]), false),
+        ("cyc_rossler_traj.json", None, true),
+    ] {
+        let text = std::fs::read_to_string(dir.join(file)).unwrap();
+        let baseline = load_run(&text).unwrap();
+        let name = baseline.meta.model_name.clone();
+        let source = std::fs::read_to_string(models.join(format!("{name}.ant"))).unwrap();
+        let problem = AntimonyProblem::parse(&source).unwrap();
+        let param = &baseline.meta.active_parameter_names[0];
+        let active = problem.parameter_index(param).unwrap_or_else(|| panic!("{file}: no parameter {param}"));
+        let lambda0 = problem.parameter_values();
+        let u0 = match (&start, trajectory) {
+            (Some(u), _) => u.clone(),
+            (None, true) => problem.initial_state(),
+            (None, false) => problem.find_steady_state(&lambda0).unwrap_or_else(|e| panic!("{file}: no steady state: {e}")),
+        };
+        let mut options = ContinuationOptions::default();
+        apply_options_json(&text, &mut options).unwrap();
+        let cycle_max_points = options.max_points;
+        options.max_points = RunSpec::parse(&source).max_steps.unwrap_or(ContinuationOptions::default().max_points);
+        let run = CycleRun {
+            problem: &problem,
+            model_name: name.clone(),
+            model_source: format!("{name}.ant"),
+            lambda0,
+            active,
+            u0,
+            direction: baseline.meta.direction,
+            seed: if trajectory { CycleSeed::trajectory() } else { CycleSeed::Hopf },
+            intervals: 20,
+            coll_points: 4,
+            options,
+            cycle_max_points: Some(cycle_max_points),
+        };
+        let mut opts_out = run.options.clone();
+        opts_out.max_points = cycle_max_points;
+        let ours = match run.run() {
+            Ok(r) => load_run(&run_to_json_string(&r.branches, &r.meta, &opts_out, &SerialiseOptions::default())).unwrap(),
+            Err(e) => {
+                failures += 1;
+                report.push(format!("{file}: {e}"));
+                continue;
+            }
+        };
+        // The branch starts AT the Hopf point (AUTO's start, see CycleRun), so
+        // its points cannot coincide with Delphi's: the bifurcations are
+        // compared by location, and the branch itself by each Delphi point's
+        // distance from ours as a curve in (parameter, period).
+        let locations = CompareOptions { compare_points: false, ..CompareOptions::default() };
+        let (worst, checked) = period_along(&ours, &baseline);
+        // Two coefficients are properties of the MESH, not of the orbit, and
+        // the mesh histories differ (Delphi starts from a corrected circle,
+        // ours at the Hopf point): the trivial multiplier's error (an
+        // accuracy diagnostic; Morris-Lecar's fold: 0.061 here, 0.041 in
+        // Delphi at 20 intervals) is dropped, and the amplitude (peak to peak
+        // over the nodes, so it depends on where they fall on Morris-Lecar's
+        // spike: 0.19% apart) is compared to 1% here instead of 1e-3 there.
+        let (mut ours, mut baseline) = (ours, baseline);
+        let mut amplitudes = Vec::new();
+        for run in [&mut ours, &mut baseline] {
+            let mut a = Vec::new();
+            for b in run.branches.iter_mut() {
+                for info in b.bifurcations.iter_mut() {
+                    info.normal_form.remove("trivialMultiplierError");
+                    a.push(info.normal_form.remove("amplitude"));
+                }
+            }
+            amplitudes.push(a);
+        }
+        let amplitude_gap = amplitudes[0]
+            .iter()
+            .zip(&amplitudes[1])
+            .map(|(o, b)| match (o, b) {
+                (Some(o), Some(b)) => (o - b).abs() / b.abs().max(1e-12),
+                (None, None) => 0.0,
+                _ => f64::INFINITY,
+            })
+            .fold(0.0, f64::max);
+        if amplitude_gap > 1e-2 {
+            failures += 1;
+            report.push(format!("{file}: a bifurcation's amplitude differs by {amplitude_gap:.3e} relative"));
+            continue;
+        }
+        match compare_runs(&ours, &baseline, &locations) {
+            Ok(()) if checked > 0 && worst < PERIOD_TOL => {
+                report.push(format!("{file}: ok ({} bifurcations; the period at {checked} points to {worst:.2e})", baseline.total_bifurcations()))
+            }
+            Ok(()) => {
+                failures += 1;
+                report.push(format!("{file}: the period along the branch differs by {worst:.3e} relative ({checked} points compared)"));
+            }
+            Err(why) => {
+                failures += 1;
+                report.push(format!("{file}: {why}\n    ours:     {}\n    baseline: {}", summary(&ours), summary(&baseline)));
+            }
+        }
+    }
+    eprintln!("{}", report.join("\n"));
+    assert_eq!(failures, 0, "cycle baselines that do not match:\n{}", report.join("\n"));
+}
+
+/// Tolerance on a baseline point's distance from our branch, as a fraction
+/// of the branch's extent (see `period_along`).
+#[cfg(feature = "antimony")]
+const PERIOD_TOL: f64 = 1e-4;
+
+/// The largest distance of a baseline point (all but the first) from our branch as a
+/// curve in the (parameter, period) plane, each coordinate divided by the
+/// baseline branch's extent in it; points beyond our branch's ends are
+/// skipped. A distance to the curve, not a difference at a parameter value:
+/// near a Hopf point a branch can be almost vertical in the parameter (the
+/// catalytic oscillator's period goes from 124 to 138 while q2 moves 8e-4),
+/// where interpolating by the parameter is ill-conditioned. Returns (worst,
+/// number compared).
+#[cfg(feature = "antimony")]
+fn period_along(ours: &LoadedRun, baseline: &LoadedRun) -> (f64, usize) {
+    let (mut worst, mut checked) = (0.0f64, 0usize);
+    for (bo, bb) in ours.branches.iter().zip(&baseline.branches) {
+        let span = |f: &dyn Fn(&bifurcata::types::CurvePoint) -> f64| {
+            let (lo, hi) = bb.points.iter().map(f).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+            if hi > lo { hi - lo } else { 1.0 }
+        };
+        let (sl, sp) = (span(&|p| p.lambda[0]), span(&|p| p.period));
+        let xy = |p: &bifurcata::types::CurvePoint| (p.lambda[0] / sl, p.period / sp);
+        // Delphi's first point is its starting circle (corrected at a fixed
+        // amplitude), off the branch: Goodwin's period there is 8.6509, the
+        // Hopf's and its own next point's 8.6481. Ours starts AT the Hopf.
+        for pb in bb.points.iter().skip(1) {
+            let (bx, by) = xy(pb);
+            // Distance to each segment of our branch; only a projection that
+            // falls inside a segment counts, so points past our ends are skipped.
+            let best = bo
+                .points
+                .windows(2)
+                .filter_map(|w| {
+                    let ((ax, ay), (cx, cy)) = (xy(&w[0]), xy(&w[1]));
+                    let (dx, dy) = (cx - ax, cy - ay);
+                    let len2 = dx * dx + dy * dy;
+                    if len2 == 0.0 {
+                        return None;
+                    }
+                    let f = ((bx - ax) * dx + (by - ay) * dy) / len2;
+                    (0.0..=1.0).contains(&f).then(|| ((ax + f * dx - bx).powi(2) + (ay + f * dy - by).powi(2)).sqrt())
+                })
+                .fold(f64::INFINITY, f64::min);
+            if best.is_finite() {
+                worst = worst.max(best);
+                checked += 1;
+            }
+        }
+    }
+    (worst, checked)
+}

@@ -66,15 +66,26 @@ no callback-only access) so they cross that boundary easily.
   and `HopfCurveSystem` (GH, BT, ZH, HH), sharing a private `CurveFrame`;
   `start_fold_curve_at` / `start_hopf_curve_at` / `can_switch_at`. The
   curves re-border through the `DefiningSystem::point_accepted` hook.
+- `src/collocation.rs` — periodic orbits (M6): `GaussRule`, `LagrangeBasis`,
+  `PeriodicOrbitSystem` (orthogonal collocation at fixed parameters, integral
+  phase condition, mesh adaptation), `PeriodicOrbitCurve` (the cycle branch:
+  Floquet multipliers, LPC/PD/NS/BPC), `start_cycle_branch_at_hopf` (AUTO's
+  start) and `start_cycle_at_hopf` (Delphi's corrected circle),
+  `seed_cycle_from_trajectory`.
+- `src/condensation.rs` — `BlockShape`, `CondensedLu`, `Factorization`:
+  condensation of parameters for block-structured Jacobians.
 - `src/serialise.rs` — `bifurcata/1` JSON (write, load), settings files, CSV,
   the comparator.
 - `src/run.rs` — an equilibrium run as the harness does it (both directions,
   exit codes; `run_switching` adds the children of each branch point, one
   level deep); `CurveRun` a codim-2 run (seed from the equilibrium branch in
   the first parameter, the curve both ways, `switch` for the other kind at
-  ZH/BT); `src/models.rs` — the built-in models;
+  ZH/BT); `CycleRun` a cycle branch (from the first Hopf point on the
+  equilibrium branch, or from a trajectory both ways);
+  `src/models.rs` — the built-in models;
   `src/bin/bifurcata.rs` — the console harness (`run [--switch]`,
-  `curve --param2 Q --type fold|hopf [--switch]`, `compare`, `models`),
+  `curve --param2 Q --type fold|hopf [--switch]`, `cycles [--seed
+  hopf|trajectory[:x,..]] [--intervals n] [--coll-points m]`, `compare`, `models`),
   which also refuses a model with a hidden conservation law.
 - `src/runspec.rs` — `RunSpec`, the `[bifurcation]` block a model carries in a
   comment (parameter, range, ds, dsMax, maxSteps, plot); the harness and
@@ -83,7 +94,7 @@ no callback-only access) so they cross that boundary easily.
   model crate (git dependency): reduced state, conserved totals as `_CSUM0…`.
 - `tests/` — one file per ported Delphi suite (`stage0`, `newton`,
   `continuation`, `bialternate`, `scale`, `serialise`, `derivatives`,
-  `normal_forms`, `branch_switch`, `codim2`), `test_problems`,
+  `normal_forms`, `branch_switch`, `codim2`, `collocation`), `test_problems`,
   `baselines` (Delphi baselines, read in place; skip if absent), the
   closed-form `pp2` and `lab2` (feature `antimony`), and `matcont`: the
   MatCont manual's catalytic oscillator (August 2019 manual, sections 8.1.5
@@ -211,6 +222,38 @@ no callback-only access) so they cross that boundary easily.
   9.7 s (18.5 s dense). No baseline moved. What dominates now is assembling
   the Jacobian (17 ms there, several times a step), as Delphi found after
   condensing; wasm has not been timed.
+- **The branch-point tangent rule is opt-in** (M6 step 6):
+  `DefiningSystem::branch_point_tangent_rule()`, true only for
+  `EquilibriumCurve`. On Tyson's cycle branch, near its Hopf point, all
+  three conditions held (DG has two small singular values there: the cycle
+  and the constant family), the rule swung the tangent, and the branch died
+  at 14 points with StepTooSmall. Without it, 150 points at 2 iterations a
+  step. Only the Delphi baselines (Tyson) catch the rule switched on for
+  every system; no closed-form problem here trips it.
+- **A cycle branch starts AT its Hopf point** (M6 step 6, AUTO's way, a
+  deviation from Delphi): `start_cycle_branch_at_hopf` gives the constant
+  orbit there (it satisfies the equations exactly) and the predicted
+  circle's shape as the tangent, and `ContinuationEngine::
+  initialise_with_tangent` starts from both without correcting or taking
+  a null vector. Delphi's start (correct a small circle, take DG's null
+  vector, probe six steps for the direction) failed on the catalytic
+  oscillator: the corrected circle landed beside the trivial family and the
+  null vector was pure period, so the branch never moved. Now every model
+  runs at 1-2 Newton iterations a step, one branch, no direction probe. The
+  constant orbit cannot be a phase reference (zero derivative), so
+  `point_accepted` keeps the circle until the orbit has an amplitude.
+- **The cycle baselines are compared as curves** (`tests/baselines.rs`):
+  our points cannot coincide with Delphi's (different first point), so the
+  bifurcations are compared by location and each Delphi point by its
+  distance to our branch in (parameter, period), scaled by the branch's
+  extent: all eight within 1e-5 (Rossler 1e-11). Delphi's first point is
+  skipped: it is its corrected circle, off the curve (Goodwin's period
+  8.6509 there against the Hopf's 8.6481). Interpolating the period at
+  Delphi's parameter values failed on Goodwin and the catalytic oscillator,
+  whose branches are nearly vertical in the parameter. Two coefficients
+  depend on the mesh history: `trivialMultiplierError` is not compared, and
+  `amplitude` (peak to peak over the nodes; Morris-Lecar's spike, 0.19%
+  apart) only to 1%. Morris-Lecar's LPC agrees to 9e-7 in Iapp.
 - **`CurveRun` bounds only its first parameter.** The catalytic oscillator's
   fold curve runs off to k -> infinity while q2 levels out, so it ends only
   at the point limit. A range for the second parameter is worth adding.
