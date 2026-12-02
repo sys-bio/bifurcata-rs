@@ -211,7 +211,11 @@ no callback-only access) so they cross that boundary easily.
   orbit within 3x the predictor's amplitude is the Hopf itself). Where a
   branch from a Hopf point turns at zero amplitude, the shrinking-orbit
   guard declines it first; the origin guard is for a turn located at an
-  amplitude near the starting one, which no test here produces.
+  amplitude near the starting one, which no test here produces. On a
+  re-mesh (M6 step 4): the collapse-onto-the-trivial-orbit revert (no
+  re-solve here collapses), and in the engine, dropping the secant (only
+  the secant predictor reads it) and re-evaluating the test functions (a
+  stale value matters only when one is near zero as the mesh changes).
 - **`--trace` is not implemented.** The baseline tests take their options
   from the baseline's own `run.options`, not from the model's block.
 

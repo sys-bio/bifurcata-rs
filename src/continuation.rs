@@ -62,6 +62,11 @@ pub struct ContinuationOptions {
     /// branch — something the iteration count alone will not reveal.
     pub max_tangent_angle_deg: f64,
 
+    /// Re-mesh every this many accepted points, for a defining system that
+    /// has a mesh (a cycle branch; section 7.3); 0 switches it off. Default 3,
+    /// AUTO's NADAPT. Other systems ignore it.
+    pub adapt_mesh_every: usize,
+
     pub predictor: PredictorKind,
     pub corrector: CorrectorKind,
 }
@@ -89,6 +94,7 @@ impl Default for ContinuationOptions {
             eigenvalue_zero_tol: 1e-8,
             compute_normal_forms: true,
             max_tangent_angle_deg: 30.0,
+            adapt_mesh_every: 3,
             predictor: PredictorKind::Tangent,
             corrector: CorrectorKind::Palc,
         }
@@ -136,6 +142,17 @@ pub trait DefiningSystem {
     /// state that should follow the curve - the borders of a codimension-2
     /// functional - updates it here. Default: nothing.
     fn point_accepted(&self, _x: &[f64]) {}
+
+    /// Re-represent the accepted point on a better discretisation (a cycle
+    /// branch re-meshing its orbit, section 7.3): the new x and a reference
+    /// tangent interpolated onto it, or `Err(reason)` to leave everything as
+    /// it is. The engine then drops the secant, recomputes the tangent from
+    /// the reference and re-evaluates the test functions, so the next sign
+    /// comparison has both sides in one representation. Called every
+    /// `adapt_mesh_every` accepted points, after detection. Default: no mesh.
+    fn adapt(&self, _x: &[f64], _tau: &[f64]) -> Result<(Vec<f64>, Vec<f64>), String> {
+        Err(String::new())
+    }
 }
 
 impl<T: DefiningSystem + ?Sized> DefiningSystem for &T {
@@ -168,6 +185,9 @@ impl<T: DefiningSystem + ?Sized> DefiningSystem for &T {
     }
     fn point_accepted(&self, x: &[f64]) {
         (**self).point_accepted(x)
+    }
+    fn adapt(&self, x: &[f64], tau: &[f64]) -> Result<(Vec<f64>, Vec<f64>), String> {
+        (**self).adapt(x, tau)
     }
 }
 
@@ -276,6 +296,9 @@ pub struct ContinuationEngine<S: DefiningSystem> {
     terminated: bool,
     last_status: SolveStatus,
     next_bifurcation_id: usize,
+    since_mesh_adapt: usize,
+    mesh_adaptations: usize,
+    last_mesh_detail: String,
     last_predictor: Cell<PredictorKind>,
     last_corrector: Cell<CorrectorKind>,
 
@@ -338,6 +361,9 @@ impl<S: DefiningSystem> ContinuationEngine<S> {
             terminated: false,
             last_status: SolveStatus::ok(),
             next_bifurcation_id: 0,
+            since_mesh_adapt: 0,
+            mesh_adaptations: 0,
+            last_mesh_detail: String::new(),
             last_predictor: Cell::new(PredictorKind::Tangent),
             last_corrector: Cell::new(CorrectorKind::Palc),
             on_point: None,
@@ -396,6 +422,50 @@ impl<S: DefiningSystem> ContinuationEngine<S> {
 
     /// Bifurcation ids are allocated per engine; a caller building a tree of
     /// branches seeds this with a running total to keep them unique.
+    /// How many times the system re-meshed during this run.
+    pub fn mesh_adaptations(&self) -> usize {
+        self.mesh_adaptations
+    }
+
+    /// Why the last re-mesh happened or was declined.
+    pub fn last_mesh_detail(&self) -> &str {
+        &self.last_mesh_detail
+    }
+
+    /// Every `adapt_mesh_every` accepted points, offer the system a re-mesh.
+    /// The point is recorded and searched for bifurcations by now, so the old
+    /// representation has done all it is needed for. What cannot cross a
+    /// change of mesh is discarded, not reinterpreted: the secant is dropped,
+    /// the tangent recomputed (from the interpolated reference, which keeps
+    /// the direction of travel), and the test functions re-evaluated.
+    fn maybe_adapt_mesh(&mut self) {
+        let every = self.options.adapt_mesh_every;
+        if every == 0 {
+            return;
+        }
+        self.since_mesh_adapt += 1;
+        if self.since_mesh_adapt < every {
+            return;
+        }
+        self.since_mesh_adapt = 0;
+        match self.system.adapt(&self.x, &self.tau) {
+            Err(detail) => self.last_mesh_detail = detail,
+            Ok((x, tau_ref)) => {
+                self.x = x;
+                self.secant = None;
+                // A failed solve keeps the interpolated tangent: a worse
+                // tangent, but a real direction; the next corrector fixes the
+                // point regardless.
+                self.tau = self.compute_tangent(&self.x, &tau_ref).unwrap_or(tau_ref);
+                if self.options.detect_bifurcations {
+                    self.system.test_functions(&self.x, &self.tau, &mut self.psi);
+                }
+                self.mesh_adaptations += 1;
+                self.last_mesh_detail = "re-meshed".to_owned();
+            }
+        }
+    }
+
     pub fn next_bifurcation_id(&self) -> usize {
         self.next_bifurcation_id
     }
@@ -799,6 +869,8 @@ impl<S: DefiningSystem> ContinuationEngine<S> {
             self.terminate(reason, "");
             return StepResult::Boundary;
         }
+
+        self.maybe_adapt_mesh();
 
         // Step adaptation (§5.1).
         if iterations <= self.options.target_newton_iterations {

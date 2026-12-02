@@ -16,12 +16,14 @@
 //! must integrate exactly to its order, because an error there gives a solve
 //! that converges neatly to slightly the wrong answer.
 
-use bifurcata::collocation::{GaussRule, LagrangeBasis, PeriodicOrbitCurve, PeriodicOrbitSystem, floquet_multipliers, multiplier_test_functions, start_cycle_at_hopf};
+use bifurcata::collocation::{
+    GaussRule, LagrangeBasis, PeriodicOrbitCurve, PeriodicOrbitSystem, floquet_multipliers, multiplier_test_functions, seed_cycle_from_trajectory, start_cycle_at_hopf,
+};
 use bifurcata::complex::cx;
 use bifurcata::continuation::{ContinuationEngine, ContinuationOptions, DefiningSystem};
 use bifurcata::matrix::Matrix;
 use bifurcata::test_problems::Brusselator;
-use bifurcata::types::{BifurcationKind, CurvePoint};
+use bifurcata::types::{BifurcationKind, CurvePoint, StepResult};
 use bifurcata::newton::{NewtonOptions, NewtonSolver, NonlinearSystem};
 use bifurcata::problem::BifurcationProblem;
 
@@ -290,18 +292,26 @@ fn a_cycle_branch_from_a_located_hopf_point() {
     let hopf = CurvePoint { u: Brusselator::equilibrium(a, b_hopf).to_vec(), lambda: vec![a, b_hopf], ..Default::default() };
     let (curve, x0) = start_cycle_at_hopf(Brusselator, &hopf, 1, 0.05, 20, 4).expect("the cycle predicted at the Hopf point");
     close(curve.start_amplitude(), 0.1, 1e-12, "the predictor peak-to-peak amplitude is twice the radius asked for");
+    // The phase reference follows the branch: after a run it is the last
+    // accepted orbit (a stale one still pins the phase on a branch this tame,
+    // so nothing else here notices; found by mutation). Checked on a short
+    // run without re-meshing, which deliberately leaves the reference at the
+    // interpolated orbit.
+    {
+        let (short, x0) = start_cycle_at_hopf(Brusselator, &hopf, 1, 0.05, 20, 4).unwrap();
+        let mut engine = ContinuationEngine::new(&short, ContinuationOptions { max_points: 10, adapt_mesh_every: 0, ..opts.clone() });
+        engine.initialise(&x0, 1).unwrap();
+        engine.run();
+        let last = engine.current_x().to_vec();
+        let mut fresh = PeriodicOrbitSystem::new(Brusselator, &[a, last[last.len() - 1]], 20, 4).unwrap();
+        fresh.set_reference(&last[..last.len() - 1]);
+        let (held, expected) = (short.orbit().reference_derivative().unwrap().to_vec(), fresh.reference_derivative().unwrap().to_vec());
+        let d = held.iter().zip(&expected).map(|(p, q)| (p - q).abs()).fold(0.0, f64::max);
+        assert!(d < 1e-12, "the phase reference is the last accepted orbit (max |diff| = {d:.3e})");
+    }
     let mut engine = ContinuationEngine::new(&curve, opts);
     engine.initialise(&x0, 1).expect("the cycle branch started");
     engine.run();
-    // The phase reference follows the branch: after the run it is the last
-    // accepted orbit (a stale one still pins the phase on a branch this tame,
-    // so nothing else here notices; found by mutation).
-    let last = engine.current_x().to_vec();
-    let mut fresh = PeriodicOrbitSystem::new(Brusselator, &[a, last[last.len() - 1]], 20, 4).unwrap();
-    fresh.set_reference(&last[..last.len() - 1]);
-    let (held, expected) = (curve.orbit().reference_derivative().unwrap().to_vec(), fresh.reference_derivative().unwrap().to_vec());
-    let d = held.iter().zip(&expected).map(|(p, q)| (p - q).abs()).fold(0.0, f64::max);
-    assert!(d < 1e-12, "the phase reference is the last accepted orbit (max |diff| = {d:.3e})");
     let branch = engine.into_branch();
     assert!(branch.points.len() > 20, "{} cycle points", branch.points.len());
     close(branch.points[0].period, 2.0 * std::f64::consts::PI / omega, 2e-2, "the period at onset is 2 pi / omega");
@@ -508,4 +518,247 @@ fn a_branch_through_zero_amplitude_reports_nothing_there() {
     assert!(smallest < 0.01, "the branch did shrink onto the equilibrium (smallest radius {smallest:.3e})");
     let kinds: Vec<_> = branch.bifurcations.iter().map(|b| (b.kind, b.point.lambda[0])).collect();
     assert!(kinds.is_empty(), "shrinking onto the equilibrium is the end of the branch, not a bifurcation on it: {kinds:?}");
+}
+
+// ---- Collocation: mesh adaptation ----
+
+fn monitor_ratio(phi: &[f64]) -> f64 {
+    let (lo, hi) = phi.iter().fold((f64::INFINITY, 0.0f64), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    hi / lo
+}
+
+#[test]
+fn mesh_adaptation() {
+    // Two orbits of the same model: the Brusselator cycle is a small ellipse
+    // just past its Hopf and a large, strongly non-uniform loop further on.
+    // That contrast is what the monitor function has to see.
+    let (a, b_hopf) = (1.0, 2.0);
+    let opts = ContinuationOptions { parameter_min: b_hopf - 0.05, parameter_max: 3.2, max_points: 400, ..ContinuationOptions::default() };
+    let hopf = CurvePoint { u: Brusselator::equilibrium(a, b_hopf).to_vec(), lambda: vec![a, b_hopf], ..Default::default() };
+    let (curve, x0) = start_cycle_at_hopf(Brusselator, &hopf, 1, 0.05, 30, 4).unwrap();
+    let mut engine = ContinuationEngine::new(&curve, opts);
+    engine.initialise(&x0, 1).expect("the Brusselator cycle branch started");
+    for _ in 0..5 {
+        engine.step();
+    }
+    let inner = |x: &[f64]| x[..x.len() - 1].to_vec();
+    let small_ratio = monitor_ratio(&curve.orbit().monitor_function(&inner(engine.current_x())));
+    while engine.step() == StepResult::Ok && curve.amplitude_of(engine.current_x()) <= 2.0 {}
+    let big = engine.current_x().to_vec();
+    assert!(curve.amplitude_of(&big) > 2.0, "the branch reached a large orbit (amplitude {:.4})", curve.amplitude_of(&big));
+    let mut x = inner(&big);
+    let big_ratio = monitor_ratio(&curve.orbit().monitor_function(&x));
+    assert!(big_ratio > small_ratio, "the monitor says the large orbit is the less uniform one ({big_ratio:.2} against {small_ratio:.2})");
+
+    // Re-mesh it on a standalone copy of the orbit system (the curve's own
+    // mesh may already have moved in the loop; this copies it).
+    let mut sys = PeriodicOrbitSystem::new(Brusselator, &[a, big[big.len() - 1]], 30, 4).unwrap();
+    sys.adopt_mesh(curve.orbit().mesh());
+    let period = x[x.len() - 1];
+    let uniform = 1.0 / 30.0;
+    sys.adapt_mesh(&mut x).expect("the large orbit re-meshes");
+    let mesh = sys.mesh().to_vec();
+    assert!(sys.smallest_interval() < uniform, "the mesh concentrated: smallest interval {:.4e} against {uniform:.4e}", sys.smallest_interval());
+    assert!(mesh.windows(2).all(|w| w[1] > w[0]), "strictly increasing");
+    assert!(mesh[0] == 0.0 && mesh[30] == 1.0, "from 0 to 1");
+    assert_eq!(x[x.len() - 1], period, "the period is untouched by re-meshing");
+    sys.set_reference(&x);
+    solve(&sys, &mut x).expect("the orbit re-solves on the adapted mesh");
+    let solved = x[x.len() - 1];
+    assert!((solved - period).abs() < 0.05 * period, "to the same orbit: period {solved:.8} against {period:.8}");
+}
+
+// ---- Collocation: a relaxation oscillator ----
+
+/// Van der Pol: x' = y, y' = mu (1 - x^2) y - x. Parameter [mu].
+struct VanDerPol;
+
+impl BifurcationProblem for VanDerPol {
+    fn state_dim(&self) -> usize {
+        2
+    }
+    fn parameter_count(&self) -> usize {
+        1
+    }
+    fn residual(&self, u: &[f64], l: &[f64], r: &mut [f64]) {
+        r[0] = u[1];
+        r[1] = l[0] * (1.0 - u[0] * u[0]) * u[1] - u[0];
+    }
+    fn jacobian(&self, u: &[f64], l: &[f64], j: &mut Matrix) {
+        *j = Matrix::from_row_major(2, 2, &[0.0, 1.0, -2.0 * l[0] * u[0] * u[1] - 1.0, l[0] * (1.0 - u[0] * u[0])]);
+    }
+}
+
+/// Van der Pol's cycle at mu = 1, seeded from a trajectory and solved onto
+/// the collocation equations, packed with mu for a curve.
+fn van_der_pol_start(curve: &PeriodicOrbitCurve<VanDerPol>) -> Vec<f64> {
+    let (mut x, _) = seed_cycle_from_trajectory(&mut curve.orbit_mut(), &[1.0], &[2.0, 0.0], 200.0, 40.0, 1e-3).expect("the trajectory seed");
+    solve(&*curve.orbit(), &mut x).expect("the seed solves onto the collocation equations");
+    x.push(1.0);
+    x
+}
+
+#[test]
+fn a_relaxation_oscillator() {
+    // Van der Pol at mu = 0 is a centre, so the Hopf predictor cannot start
+    // it; a trajectory can. External checks: the published periods 6.6633 at
+    // mu = 1 and 11.6 at mu = 5. This suite is about adapting BETWEEN runs,
+    // so the branch is traced without in-loop adaptation (with it, mu = 5
+    // would arrive already re-meshed and leave the adaptation below nothing
+    // to do).
+    let mut sys = PeriodicOrbitSystem::new(VanDerPol, &[1.0], 20, 4).unwrap();
+    let (mut x, seed_period) = seed_cycle_from_trajectory(&mut sys, &[1.0], &[2.0, 0.0], 200.0, 40.0, 1e-3).expect("van der Pol: the trajectory seed");
+    assert!((seed_period - 6.6633).abs() < 0.05, "the trajectory measured a period near 6.66 ({seed_period:.4})");
+    solve(&sys, &mut x).expect("the collocation solve converged from that seed");
+    close(x[x.len() - 1], 6.6633, 1e-3, "the period of van der Pol at mu = 1 is 6.6633, a published value");
+    let (lo, hi) = (0..sys.node_count()).map(|k| x[2 * k]).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    assert!(hi > 1.9 && lo < -1.9, "on the real orbit, x over [{lo:.6}, {hi:.6}]: the cycle of radius about 2, not the trivial solution");
+
+    let opts = ContinuationOptions { parameter_min: 0.5, parameter_max: 5.0, max_points: 1000, adapt_mesh_every: 0, ..ContinuationOptions::default() };
+    let curve = PeriodicOrbitCurve::new(VanDerPol, &[1.0], 0, 20, 4).unwrap();
+    let x0 = van_der_pol_start(&curve);
+    let mut engine = ContinuationEngine::new(&curve, opts);
+    engine.initialise(&x0, 1).expect("the van der Pol branch started");
+    while engine.step() == StepResult::Ok && engine.branch().last_point().unwrap().lambda[0] < 5.0 {}
+    let last = engine.branch().last_point().unwrap().clone();
+    assert!(last.lambda[0] >= 4.9, "the branch continued to mu = {:.4}", last.lambda[0]);
+    close(last.period, 11.6, 0.2, "with period near the published 11.6 at mu = 5");
+
+    // This is the orbit mesh adaptation exists for.
+    let end = engine.current_x().to_vec();
+    let mut x = end[..end.len() - 1].to_vec();
+    let mut sys = PeriodicOrbitSystem::new(VanDerPol, &[end[end.len() - 1]], 20, 4).unwrap();
+    let ratio = monitor_ratio(&sys.monitor_function(&x));
+    // Delphi measured 6.3; 4 separates "substantially non-uniform" from the
+    // 1.5 of a nearly harmonic cycle without pretending to more precision.
+    assert!(ratio > 4.0, "the relaxation orbit at mu = 5 has a monitor varying by a factor of {ratio:.1}");
+    let period = x[x.len() - 1];
+    sys.adapt_mesh(&mut x).expect("it re-meshes");
+    assert!(sys.smallest_interval() < 0.4 / 20.0, "concentrating hard where it is needed: smallest interval {:.4e}", sys.smallest_interval());
+    assert_eq!(x[x.len() - 1], period, "and leaves the period untouched");
+    sys.set_reference(&x);
+    solve(&sys, &mut x).expect("the orbit re-solves on the adapted mesh");
+    assert!((x[x.len() - 1] - 11.6).abs() < (period - 11.6).abs() + 1e-9, "no worse against the published period: {:.6} after adapting, {period:.6} before", x[x.len() - 1]);
+}
+
+// ---- Collocation: re-meshing inside the continuation ----
+
+/// Van der Pol continued from mu = 1 to `target`, on `nint` intervals,
+/// re-meshing every `every` points: the period interpolated to `target`
+/// (comparing LAST points would be vacuous: runs stop at different mu, and
+/// dT/dmu ~ 1.2 swamps the accuracy difference), the number of re-meshes and
+/// the smallest interval at the end.
+fn van_der_pol_period_at(nint: usize, every: usize, target: f64) -> (f64, usize, f64) {
+    let opts = ContinuationOptions { parameter_min: 0.5, parameter_max: target + 0.5, max_points: 2000, adapt_mesh_every: every, ..ContinuationOptions::default() };
+    let curve = PeriodicOrbitCurve::new(VanDerPol, &[1.0], 0, nint, 4).unwrap();
+    let x0 = van_der_pol_start(&curve);
+    let mut engine = ContinuationEngine::new(&curve, opts);
+    engine.initialise(&x0, 1).expect("the branch started");
+    while engine.step() == StepResult::Ok && engine.branch().last_point().unwrap().lambda[0] < target {}
+    let pts = &engine.branch().points;
+    assert!(pts.last().unwrap().lambda[0] >= target, "nint = {nint}: the branch reached mu = {target}");
+    let k = (1..pts.len()).rev().find(|&k| pts[k - 1].lambda[0] <= target && target <= pts[k].lambda[0]).unwrap();
+    let f = (target - pts[k - 1].lambda[0]) / (pts[k].lambda[0] - pts[k - 1].lambda[0]);
+    let period = pts[k - 1].period + f * (pts[k].period - pts[k - 1].period);
+    (period, engine.mesh_adaptations(), curve.orbit().smallest_interval())
+}
+
+#[test]
+fn re_meshing_inside_the_continuation() {
+    // The orbit changes along the branch: a rounded loop at mu = 1, a
+    // relaxation orbit by mu = 4. The reference is the same branch at three
+    // times the resolution (van der Pol's period has no closed form at finite
+    // mu, and the published 11.6 at mu = 5 is too coarse to tell two meshes
+    // apart).
+    let (reference, _, _) = van_der_pol_period_at(48, 0, 4.0);
+    let (uniform, adapts_uniform, finest_uniform) = van_der_pol_period_at(16, 0, 4.0);
+    let (adaptive, adapts, finest) = van_der_pol_period_at(16, 3, 4.0);
+    assert_eq!(adapts_uniform, 0, "with adapt_mesh_every = 0 nothing is re-meshed");
+    close(finest_uniform, 1.0 / 16.0, 1e-12, "and the mesh stays exactly uniform");
+    assert!(adapts > 0, "with it on, the engine re-meshed {adapts} times");
+    assert!(finest < 0.7 * finest_uniform, "and the mesh it ended on is concentrated: smallest interval {finest:.4e} against {finest_uniform:.4e}");
+    let (eu, ea) = ((uniform - reference).abs(), (adaptive - reference).abs());
+    assert!(ea < 0.4 * eu, "the period at mu = 4 is closer for it: adapted out by {ea:.3e}, uniform by {eu:.3e} (a factor of {:.1})", eu / ea);
+}
+
+#[test]
+fn the_re_solve_puts_the_orbit_back_on_the_curve() {
+    // Interpolation alone leaves the orbit near the curve, not on it (Delphi:
+    // collocation residual ~6e+1), worst where the adaptation was needed; the
+    // in-loop re-mesh therefore re-solves at the fixed parameter. Checked on
+    // the residual block by block: collocation and periodicity say whether
+    // the orbit is right; the phase row only where t = 0 sits.
+    let opts = ContinuationOptions { parameter_min: 0.5, parameter_max: 4.5, max_points: 2000, adapt_mesh_every: 0, ..ContinuationOptions::default() };
+    let curve = PeriodicOrbitCurve::new(VanDerPol, &[1.0], 0, 16, 4).unwrap();
+    let x0 = van_der_pol_start(&curve);
+    let mut engine = ContinuationEngine::new(&curve, opts);
+    engine.initialise(&x0, 1).unwrap();
+    while engine.step() == StepResult::Ok && engine.branch().last_point().unwrap().lambda[0] < 4.0 {}
+    let x = engine.current_x().to_vec();
+    assert!(x[x.len() - 1] >= 4.0, "a relaxation orbit was reached on a uniform mesh");
+    let split = |g: &[f64]| {
+        let ncoll = 2 * 16 * 4;
+        let m = |r: &[f64]| r.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        (m(&g[..ncoll]), m(&g[ncoll..ncoll + 2]), m(&g[ncoll + 2..]))
+    };
+    let mut g = vec![0.0; curve.system_dim() - 1];
+    curve.residual(&x, &mut g);
+    let (c, p, _) = split(&g);
+    assert!(c < 1e-8 && p < 1e-8, "it sits on the curve to begin with: collocation {c:.3e}, periodicity {p:.3e}");
+    let tau = vec![0.0; x.len()];
+    let (x2, _) = curve.adapt(&x, &tau).expect("the orbit re-meshes");
+    curve.residual(&x2, &mut g);
+    let (c, p, phase) = split(&g);
+    assert!(c < 1e-8 && p < 1e-8, "and comes back ON the curve, not merely near it: collocation {c:.3e}, periodicity {p:.3e}");
+    assert!(phase < 1e-8, "with the phase row satisfied too ({phase:.3e}): the reference it was solved against is left in place");
+}
+
+#[test]
+fn interpolation_onto_a_new_mesh() {
+    // Not in the Delphi suite (found by mutation: the re-solve after a
+    // re-mesh repairs a mis-timed interpolation, so no branch result moves).
+    // The circle sampled on a uniform mesh, interpolated onto a non-uniform
+    // one, must be the circle at the NEW node times, to degree-4
+    // interpolation accuracy.
+    let mut sys = PeriodicOrbitSystem::new(HopfCircle, &[MU, OMEGA], 20, 4).unwrap();
+    let r = MU.sqrt();
+    let x = sys.guess_from_circle(&[0.0, 0.0], &[1.0, 0.0], &[0.0, -1.0], r, 3.0);
+    let new_mesh: Vec<f64> = (0..=20).map(|j| { let s = j as f64 / 20.0; s + 0.1 * (2.0 * std::f64::consts::PI * s).sin() / (2.0 * std::f64::consts::PI) }).collect();
+    let y = sys.interpolate_onto(&new_mesh, &x);
+    assert_eq!(y[y.len() - 1], 3.0, "the trailing entry (the period) is carried over");
+    sys.adopt_mesh(&new_mesh);
+    assert!(!sys.has_reference(), "adopting a mesh drops the reference, which referred to the old one");
+    let tau = 2.0 * std::f64::consts::PI;
+    let worst = (0..sys.node_count()).map(|k| {
+        let t = tau * sys.node_time(k);
+        (y[2 * k] - r * t.cos()).abs().max((y[2 * k + 1] - r * t.sin()).abs())
+    }).fold(0.0, f64::max);
+    assert!(worst < 1e-5, "the interpolated orbit is the circle at the new node times (worst |diff| = {worst:.3e})");
+    // And evaluate_at reproduces the nodes exactly.
+    let v = sys.evaluate_at(&y, sys.node_time(7));
+    assert!((v[0] - y[14]).abs() < 1e-12 && (v[1] - y[15]).abs() < 1e-12, "evaluate_at at a node time is the node value");
+}
+
+#[test]
+fn after_a_re_mesh_the_engine_has_a_true_tangent() {
+    // Not in the Delphi suite (found by mutation: the engine copes with the
+    // interpolated tangent, so the branch results do not show it). After a
+    // re-mesh the engine recomputes the tangent on the new mesh, so it is a
+    // genuine null vector of DG there; the interpolated reference is not.
+    // Re-meshing at every point makes the run's last action a re-mesh.
+    let opts = ContinuationOptions { parameter_min: 0.5, parameter_max: 4.5, max_points: 40, adapt_mesh_every: 1, ..ContinuationOptions::default() };
+    let curve = PeriodicOrbitCurve::new(VanDerPol, &[1.0], 0, 16, 4).unwrap();
+    curve.set_adapt_ratio(1.0);
+    let x0 = van_der_pol_start(&curve);
+    let mut engine = ContinuationEngine::new(&curve, opts);
+    engine.initialise(&x0, 1).unwrap();
+    engine.run();
+    assert!(engine.mesh_adaptations() > 10, "the mesh was adapted at nearly every point ({})", engine.mesh_adaptations());
+    assert_eq!(engine.last_mesh_detail(), "re-meshed", "and the last thing the run did was re-mesh");
+    let (x, tau) = (engine.current_x().to_vec(), engine.current_tangent().to_vec());
+    let n = curve.system_dim();
+    let mut dg = Matrix::zeros(n - 1, n);
+    curve.jacobian(&x, &mut dg);
+    let residual = dg.mul_vec(&tau).iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    assert!(residual < 1e-8, "DG tau = 0 on the new mesh (max |DG tau| = {residual:.3e})");
 }

@@ -45,7 +45,7 @@ use crate::continuation::DefiningSystem;
 use crate::complex::{Complex, cx};
 use crate::linalg::{Lu, eigen, eigenvalues};
 use crate::matrix::Matrix;
-use crate::newton::NonlinearSystem;
+use crate::newton::{NewtonOptions, NewtonSolver, NonlinearSystem};
 use crate::problem::BifurcationProblem;
 use crate::types::{BifurcationInfo, BifurcationKind, Confidence, CurvePoint, SolveCode, SolveStatus};
 
@@ -474,6 +474,7 @@ pub struct PeriodicOrbitCurve<P: BifurcationProblem> {
     /// Hopf itself, where every test function fires.
     origin_factor: Cell<f64>,
     last_trivial_error: Cell<f64>,
+    adapt_ratio: Cell<f64>,
 }
 
 impl<P: BifurcationProblem> PeriodicOrbitCurve<P> {
@@ -496,12 +497,19 @@ impl<P: BifurcationProblem> PeriodicOrbitCurve<P> {
             min_amplitude_fraction: Cell::new(1e-3),
             origin_factor: Cell::new(3.0),
             last_trivial_error: Cell::new(f64::NAN),
+            adapt_ratio: Cell::new(1.5),
         })
     }
 
     /// The orbit system (mesh, reference, node layout).
     pub fn orbit(&self) -> std::cell::Ref<'_, PeriodicOrbitSystem<P>> {
         self.orbit.borrow()
+    }
+
+    /// The orbit system, mutably: to seed it (`seed_cycle_from_trajectory`),
+    /// or set its reference or mesh, before a run. Not during one.
+    pub fn orbit_mut(&self) -> std::cell::RefMut<'_, PeriodicOrbitSystem<P>> {
+        self.orbit.borrow_mut()
     }
 
     pub fn state_dim(&self) -> usize {
@@ -773,6 +781,10 @@ impl<P: BifurcationProblem> DefiningSystem for PeriodicOrbitCurve<P> {
         p
     }
 
+    fn adapt(&self, x: &[f64], tau: &[f64]) -> Result<(Vec<f64>, Vec<f64>), String> {
+        self.adapt_at(x, tau)
+    }
+
     fn point_accepted(&self, x: &[f64]) {
         self.largest_amplitude.set(self.largest_amplitude.get().max(self.amplitude_of(x)));
         if self.auto_phase.get() {
@@ -941,3 +953,319 @@ const TF_BPC: usize = 3;
 const TRIVIAL_MULTIPLIER_TOL: f64 = 1e-4;
 /// How near -1 / +1 / the unit circle a multiplier must be to confirm.
 const MULTIPLIER_CONFIRM_TOL: f64 = 1e-3;
+
+// ---- Mesh adaptation (section 7.3) --------------------------------------------
+
+/// (-1)^(m-k) C(m, k): the coefficients that turn m + 1 equally spaced values
+/// into their m-th finite difference.
+fn binomial_alt(m: usize, k: usize) -> f64 {
+    let c = (1..=k).fold(1.0, |c, i| c * (m - i + 1) as f64 / i as f64);
+    if (m - k) % 2 == 1 { -c } else { c }
+}
+
+impl<P: BifurcationProblem> PeriodicOrbitSystem<P> {
+    /// The orbit at any t in [0, 1] from the interval polynomials (t clamped:
+    /// t = 1 is a legitimate request and lands on the last interval's end).
+    pub fn evaluate_at(&self, x: &[f64], t: f64) -> Vec<f64> {
+        let t = t.clamp(0.0, 1.0);
+        let mut j = 0;
+        while j < self.nint - 1 && t > self.mesh[j + 1] {
+            j += 1;
+        }
+        let zeta = (t - self.mesh[j]) / (self.mesh[j + 1] - self.mesh[j]);
+        let local = |k: usize| k as f64 / self.m as f64;
+        let mut v = vec![0.0; self.n];
+        for k in 0..=self.m {
+            let (mut num, mut den) = (1.0, 1.0);
+            for i in (0..=self.m).filter(|&i| i != k) {
+                num *= zeta - local(i);
+                den *= local(k) - local(i);
+            }
+            let l = num / den;
+            let g = self.node_index(j, k) * self.n;
+            for i in 0..self.n {
+                v[i] += l * x[g + i];
+            }
+        }
+        v
+    }
+
+    /// Doedel's monitor, one value per interval: the jump in the m-th
+    /// derivative of the interval polynomials between neighbours, per unit
+    /// length, floored at 1e-4 of the largest and raised to 1/(m+1). The m-th
+    /// derivative of a degree-m polynomial on equally spaced nodes is m!/h^m
+    /// times their m-th finite difference; the constant m! is dropped (only
+    /// the variation matters).
+    pub fn monitor_function(&self, x: &[f64]) -> Vec<f64> {
+        let (n, m, nint) = (self.n, self.m, self.nint);
+        let d: Vec<Vec<f64>> = (0..nint)
+            .map(|j| {
+                let h = self.mesh[j + 1] - self.mesh[j];
+                (0..n).map(|i| (0..=m).map(|k| binomial_alt(m, k) * x[self.node_index(j, k) * n + i]).sum::<f64>() / h.powi(m as i32)).collect()
+            })
+            .collect();
+        let mut phi = vec![0.0; nint];
+        for j in 0..nint {
+            // The neighbour: the next interval, or the previous for the last.
+            let mut k = (j + 1).min(nint - 1);
+            if k == j {
+                k = j.saturating_sub(1);
+            }
+            let jump = (0..n).map(|i| (d[k][i] - d[j][i]).abs()).fold(0.0, f64::max);
+            let mut h = 0.5 * ((self.mesh[j + 1] - self.mesh[j]) + (self.mesh[k + 1] - self.mesh[k]));
+            if h <= 0.0 {
+                h = 1.0;
+            }
+            phi[j] = jump / h;
+        }
+        let biggest = phi.iter().cloned().fold(0.0, f64::max);
+        let floor = if biggest > 0.0 { 1e-4 * biggest } else { 1.0 };
+        phi.iter().map(|v| v.max(floor).powf(1.0 / (m + 1) as f64)).collect()
+    }
+
+    /// A new mesh equidistributing the monitor, and how far from flat the
+    /// monitor is (largest / smallest), for the caller to judge whether a
+    /// re-mesh is worth its cost. `None` with fewer than 3 intervals or a
+    /// monitor that is identically zero.
+    pub fn plan_mesh(&self, x: &[f64]) -> Option<(Vec<f64>, f64)> {
+        let nint = self.nint;
+        if nint < 3 {
+            return None;
+        }
+        let phi = self.monitor_function(x);
+        let mut cum = vec![0.0; nint + 1];
+        for j in 0..nint {
+            cum[j + 1] = cum[j] + phi[j] * (self.mesh[j + 1] - self.mesh[j]);
+        }
+        let total = cum[nint];
+        if total <= 0.0 {
+            return None;
+        }
+        let (lo, hi) = phi.iter().fold((f64::INFINITY, 0.0f64), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        let ratio = hi / lo.max(1e-300);
+        let mut mesh = vec![0.0; nint + 1];
+        mesh[nint] = 1.0;
+        let mut seg = 0;
+        for (i, point) in mesh.iter_mut().enumerate().take(nint).skip(1) {
+            let target = total * i as f64 / nint as f64;
+            while seg < nint - 1 && cum[seg + 1] < target {
+                seg += 1;
+            }
+            let frac = if cum[seg + 1] > cum[seg] { (target - cum[seg]) / (cum[seg + 1] - cum[seg]) } else { 0.0 };
+            *point = self.mesh[seg] + frac * (self.mesh[seg + 1] - self.mesh[seg]);
+        }
+        Some((mesh, ratio))
+    }
+
+    /// `source` (node values and a trailing entry) read off the CURRENT mesh
+    /// at the node times of `new_mesh`, so the current mesh must still be in
+    /// place: adopt after every interpolation, not before. The trailing entry
+    /// (the period, or a tangent's period component) is not a function of t
+    /// and is carried over unchanged.
+    pub fn interpolate_onto(&self, new_mesh: &[f64], source: &[f64]) -> Vec<f64> {
+        let n = self.n;
+        let mut dest = vec![0.0; n * self.node_count() + 1];
+        for j in 0..self.nint {
+            for k in 0..=self.m {
+                let t = new_mesh[j] + (k as f64 / self.m as f64) * (new_mesh[j + 1] - new_mesh[j]);
+                let v = self.evaluate_at(source, t);
+                let g = self.node_index(j, k) * n;
+                dest[g..g + n].copy_from_slice(&v);
+            }
+        }
+        dest[n * self.node_count()] = source[n * self.node_count()];
+        dest
+    }
+
+    /// Adopt a new mesh. The phase reference referred to the old one, so it
+    /// is dropped: set a new one before solving.
+    pub fn adopt_mesh(&mut self, mesh: &[f64]) {
+        self.mesh = mesh.to_vec();
+        self.ref_deriv = None;
+    }
+
+    /// Re-mesh `x` in place, interpolated (not re-solved: the caller decides
+    /// whether to solve). Returns a description, or why nothing changed.
+    pub fn adapt_mesh(&mut self, x: &mut Vec<f64>) -> Result<String, String> {
+        let (mesh, ratio) = self.plan_mesh(x).ok_or("too few intervals to adapt, or a flat monitor; mesh unchanged")?;
+        *x = self.interpolate_onto(&mesh, x);
+        self.adopt_mesh(&mesh);
+        Ok(format!(
+            "mesh adapted: the monitor varies by a factor of {ratio:.1} across the orbit, smallest interval now {:.3e} against {:.3e} uniform",
+            self.smallest_interval(),
+            1.0 / self.nint as f64
+        ))
+    }
+
+    pub fn smallest_interval(&self) -> f64 {
+        self.mesh.windows(2).map(|w| w[1] - w[0]).fold(1.0, f64::min)
+    }
+}
+
+impl<P: BifurcationProblem> PeriodicOrbitCurve<P> {
+    /// How uneven the monitor must be (largest / smallest) before an in-loop
+    /// re-mesh is worth its re-solve; default 1.5. Too low has a real cost:
+    /// every re-mesh moves the point slightly and drops the secant.
+    pub fn set_adapt_ratio(&self, ratio: f64) {
+        self.adapt_ratio.set(ratio);
+    }
+
+    /// The in-loop re-mesh (section 7.3), Delphi's `AdaptAt`. Both the point
+    /// and its tangent are read off the OLD mesh before the new one is
+    /// adopted. Interpolation alone leaves the orbit near the curve but not on
+    /// it (collocation residual ~6e+1 measured, worst exactly where the
+    /// adaptation was needed), so the orbit is re-solved at the FIXED
+    /// parameter: a re-representation, not a step. Guarded twice: a failed
+    /// solve, or one that collapsed onto the trivial constant orbit (a strong
+    /// attractor), reverts everything.
+    ///
+    /// The phase reference is set to the interpolated orbit before the solve
+    /// and deliberately NOT re-pointed at the answer, which would
+    /// un-satisfy the phase row it was just solved against (6.6e-1 measured on
+    /// van der Pol with the orbit right to 1e-11; see `set_reference`).
+    fn adapt_at(&self, x: &[f64], tau: &[f64]) -> Result<(Vec<f64>, Vec<f64>), String> {
+        self.sync_lambda(x);
+        let inner_len = self.n * self.nodes + 1;
+        let mut orbit = self.orbit.borrow_mut();
+        let (mesh, ratio) = orbit.plan_mesh(&x[..inner_len]).ok_or("the monitor function is flat, so there is no mesh worth redistributing to")?;
+        if ratio < self.adapt_ratio.get() {
+            return Err(format!("the monitor varies by a factor of {ratio:.2} across the orbit, under the {:.2} that makes re-meshing worth its cost", self.adapt_ratio.get()));
+        }
+        let old_mesh = orbit.mesh().to_vec();
+        let amp_before = self.amplitude_of(x);
+        let mut inner = orbit.interpolate_onto(&mesh, &x[..inner_len]);
+        let inner_tau = orbit.interpolate_onto(&mesh, &tau[..inner_len]);
+        orbit.adopt_mesh(&mesh);
+        orbit.set_reference(&inner);
+        let revert = |orbit: &mut PeriodicOrbitSystem<P>| {
+            orbit.adopt_mesh(&old_mesh);
+            orbit.set_reference(&x[..inner_len]);
+        };
+        if let Err(e) = NewtonSolver::new(NewtonOptions::default()).solve(&*orbit, &mut inner) {
+            revert(&mut orbit);
+            return Err(format!("the orbit would not re-solve on the adapted mesh ({}), so the mesh was left as it was", e.detail));
+        }
+        let mut new_x = inner;
+        new_x.push(self.parameter(x));
+        let amp_after = self.amplitude_of(&new_x);
+        if amp_after < 0.5 * amp_before {
+            revert(&mut orbit);
+            return Err(format!(
+                "the re-solve on the adapted mesh converged to an orbit of amplitude {amp_after:.3e} where the one it started from had {amp_before:.3e}: the trivial constant solution, not a re-meshing of this orbit, so the mesh was left as it was"
+            ));
+        }
+        let mut new_tau = inner_tau;
+        new_tau.push(tau[inner_len]);
+        let norm = new_tau.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if norm > 0.0 {
+            new_tau.iter_mut().for_each(|v| *v /= norm);
+        }
+        self.largest_amplitude.set(self.largest_amplitude.get().max(amp_after));
+        Ok((new_x, new_tau))
+    }
+}
+
+// ---- Seeding a cycle from a trajectory ------------------------------------------
+
+/// A cycle seeded by integrating onto an ATTRACTING orbit, for where the Hopf
+/// predictor cannot be used: a degenerate Hopf (van der Pol at mu = 0 is a
+/// centre: no isolated small cycle to grow), or a cycle far from any Hopf.
+/// The trivial constant orbit waits for any guess placed by hand (a radius-2
+/// circle at mu = 1, close to van der Pol's cycle in size and period, still
+/// collapsed onto it); a trajectory has no such failure mode.
+///
+/// Fixed-step RK4 (pure Rust, so any problem, browser included) through
+/// `settle` time units of transient; then a section at the running mean of
+/// the first component over the first fifth of `max_search` (zero fails for a
+/// concentration that never changes sign); one period between two upward
+/// crossings, sampled onto the orbit's node times (and set as its phase
+/// reference, at `lambda`). Returns the unknowns (node values and T) and the
+/// period. Finds STABLE cycles only; the result interpolates a trajectory, so
+/// solve it onto the collocation equations before continuing from it.
+pub fn seed_cycle_from_trajectory<P: BifurcationProblem>(
+    orbit: &mut PeriodicOrbitSystem<P>,
+    lambda: &[f64],
+    start: &[f64],
+    settle: f64,
+    max_search: f64,
+    step: f64,
+) -> Result<(Vec<f64>, f64), String> {
+    let n = orbit.state_dim();
+    if start.len() != n {
+        return Err(format!("the starting point has {} components, expected {n}", start.len()));
+    }
+    orbit.set_lambda(lambda);
+    let h = if step > 0.0 { step } else { 1e-3 };
+    let mut u = start.to_vec();
+    let (mut k1, mut k2, mut k3, mut k4, mut tmp) = (vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+    let mut rk4 = |u: &mut Vec<f64>| {
+        let p = orbit.problem();
+        p.residual(u, lambda, &mut k1);
+        (0..n).for_each(|q| tmp[q] = u[q] + 0.5 * h * k1[q]);
+        p.residual(&tmp, lambda, &mut k2);
+        (0..n).for_each(|q| tmp[q] = u[q] + 0.5 * h * k2[q]);
+        p.residual(&tmp, lambda, &mut k3);
+        (0..n).for_each(|q| tmp[q] = u[q] + h * k3[q]);
+        p.residual(&tmp, lambda, &mut k4);
+        (0..n).for_each(|q| u[q] += (h / 6.0) * (k1[q] + 2.0 * k2[q] + 2.0 * k3[q] + k4[q]));
+    };
+    let mut t = 0.0;
+    while t < settle {
+        rk4(&mut u);
+        t += h;
+        if u.iter().any(|v| !v.is_finite()) {
+            return Err("the trajectory diverged during the settling phase".to_owned());
+        }
+    }
+    // The section: the first component at its running mean.
+    let section = 0;
+    let (mut mean, mut count) = (0.0, 0usize);
+    t = 0.0;
+    while t < 0.2 * max_search {
+        rk4(&mut u);
+        mean += u[section];
+        count += 1;
+        t += h;
+    }
+    if count > 0 {
+        mean /= count as f64;
+    }
+    let (mut hist, mut hist_t): (Vec<Vec<f64>>, Vec<f64>) = (Vec::new(), Vec::new());
+    let mut prev = u[section];
+    let (mut first, mut second) = (None, None);
+    t = 0.0;
+    while t < max_search {
+        rk4(&mut u);
+        t += h;
+        hist.push(u.clone());
+        hist_t.push(t);
+        if prev < mean && u[section] >= mean {
+            if first.is_none() {
+                first = Some(t);
+            } else {
+                second = Some(t);
+                break;
+            }
+        }
+        prev = u[section];
+    }
+    let (Some(t1), Some(t2)) = (first, second) else {
+        return Err(format!("no periodic orbit was found within {max_search} time units; the trajectory may be settling to an equilibrium rather than to a cycle"));
+    };
+    let period = t2 - t1;
+    let mut x = vec![0.0; n * orbit.node_count() + 1];
+    let mut seg = 0;
+    for node in 0..orbit.node_count() {
+        let target = t1 + period * orbit.node_time(node);
+        while seg < hist_t.len() - 2 && hist_t[seg + 1] < target {
+            seg += 1;
+        }
+        let frac = if hist_t[seg + 1] > hist_t[seg] { (target - hist_t[seg]) / (hist_t[seg + 1] - hist_t[seg]) } else { 0.0 };
+        for i in 0..n {
+            x[node * n + i] = hist[seg][i] + frac * (hist[seg + 1][i] - hist[seg][i]);
+        }
+    }
+    x[n * orbit.node_count()] = period;
+    orbit.set_reference(&x);
+    Ok((x, period))
+}
