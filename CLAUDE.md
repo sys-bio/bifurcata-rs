@@ -366,6 +366,42 @@ sync never breaks its implementation.
   node) takes about 0.2 s a point at ten intervals, about ten Jacobian
   and factorisation passes a point (13 ms and 24 ms at twenty intervals):
   for step 6 (performance) to look at.
+- **Normal-form coefficients of cycle bifurcations** (M7 step 5), in
+  `cycle_codim2`: Delphi's formulas (the left null vector paired with the
+  null vector at the collocation points, so the quadrature weights cancel:
+  mesh-independent to 1e-6 and better; B through
+  `jacobian_directional_derivative`, C through the five-point stencil).
+  REPORTED in Kuznetsov's convention (Kuznetsov, Govaerts, Doedel, Dhooge,
+  SIAM J. Numer. Anal. 43 (2005); his lecture slides
+  webspace.science.uu.nl/~kouzn101/NBA/LC2.pdf give the normalisations):
+  - the fold of cycles: **b = -a/h** (the generalised eigenfunction
+    v' - f_x v = f is ours scaled to h = T), free of v's orientation and
+    scale; it matches MatCont to all printed digits (fast Morris-Lecar
+    -0.2334578, the circuit 0.1788080). Undefined where h = 0 (the period
+    does not change along the family, as on the Bautin form), so Delphi's a
+    stays the CPC test function (b has a pole there); a checked against
+    Delphi's closed form sqrt(2) T m2^(3/2), with the exponent.
+  - the period doubling: **c = c_ours / T^2** (Kuznetsov's normalisation
+    int_0^T |v|^2 = 1 and physical time; xi^2 = T eps^2 for the same doubled
+    orbit). Checked against what it PREDICTS: the period-2 orbit at alpha0 -
+    eps^2 c / (d sigma/d alpha) has an antiperiodic part of amplitude eps,
+    measured to O(eps^2) (adaptive control: 0.99861, 0.99965, 0.99991 at
+    eps 0.04, 0.02, 0.01; the cubic circuit, which exercises C, to 2e-4).
+    **MatCont's printed PD coefficients do not match** (factors 7.2 and 1342
+    on the two models after conversion, so not a convention): unresolved,
+    and not used. Delphi's magnitude was "unpinned"; this pins ours.
+  - recorded on located LPC ("b") and PD ("c", with the classification:
+    negative is supercritical) points of a cycle branch; Rossler's first PD
+    is supercritical (the cycle baseline test now checks it, where Delphi's
+    baseline says "unknown").
+  - CPC and GPD on the curves, with a **pole guard**: at a 1:2 resonance the
+    period doubling's critical multiplier becomes double, the adjoint loses
+    its overlap with the null vector, and c changes sign through a POLE;
+    the adaptive control loop's R2 points both do this (overlaps 7.8e-7 and
+    7.4e-6 against a 1e-3 threshold), and are declined. Delphi's cusp of
+    cycles (`TCuspCycles`) reports CPC at be = 0 on the unit orbit. The CPC
+    function costs an SVD per evaluation: the Bautin-with-pair test went
+    from 11 s to 26 s, for step 6.
 - **`CurveRun` bounds only its first parameter.** The catalytic oscillator's
   fold curve runs off to k -> infinity while q2 levels out, so it ends only
   at the point limit. A range for the second parameter is worth adding.

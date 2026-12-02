@@ -26,6 +26,7 @@ use bifurcata::run::{CycleRun, CycleSeed, EquilibriumRun, RunResult};
 use bifurcata::types::{BifurcationInfo, BifurcationKind};
 
 /// MatCont's `adaptx`. Parameters [alpha, beta].
+#[derive(Clone, Copy)]
 struct AdaptiveControl;
 
 impl BifurcationProblem for AdaptiveControl {
@@ -52,6 +53,7 @@ impl BifurcationProblem for AdaptiveControl {
 }
 
 /// MatCont's `MLfast`. States [v, w], parameters [y, z].
+#[derive(Clone, Copy)]
 struct MorrisLecarFast;
 
 impl BifurcationProblem for MorrisLecarFast {
@@ -269,6 +271,7 @@ fn the_fast_morris_lecar_cycles_match_matcont() {
 /// MatCont's `torBPC` (manual section 8.5.4, equation (80) with z' = y +
 /// epsilon): an autonomous electronic circuit. Parameters [beta, gamma, r,
 /// a3, b3, nu, epsilon].
+#[derive(Clone, Copy)]
 struct ElectronicCircuit;
 
 const NU: usize = 5;
@@ -439,8 +442,11 @@ fn the_adaptive_control_period_doubling_curve_matches_matcont() {
     // crosses -1 at alpha = 0), and nothing else is.
     let opts = ContinuationOptions { parameter_min: -1.5, parameter_max: 1.5, max_points: 400, ..ContinuationOptions::default() };
     let mut crossings = Vec::new();
+    let declined = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     for direction in [1, -1] {
         let mut engine = ContinuationEngine::new(&curve, opts.clone());
+        let sink = std::rc::Rc::clone(&declined);
+        engine.on_declined(move |d| sink.borrow_mut().push((d.kind, d.parameter, d.detail.clone())));
         engine.initialise(&x0, direction).unwrap();
         let mut prev = engine.current_x().to_vec();
         loop {
@@ -464,6 +470,16 @@ fn the_adaptive_control_period_doubling_curve_matches_matcont() {
             prev = now;
         }
     }
+    // At a 1:2 resonance the period doubling's critical multiplier becomes
+    // double, the adjoint loses its overlap with the null vector, and the
+    // coefficient c passes through a POLE (it has opposite signs on the two
+    // sides of alpha = 0, as MatCont's do): that sign change is declined, not
+    // reported as a generalised period doubling (M7 step 5).
+    let declined = declined.borrow();
+    assert!(
+        declined.iter().any(|(k, alpha, d)| *k == BifurcationKind::GeneralisedFlip && alpha.abs() < 1e-3 && d.contains("pole")),
+        "the coefficient's sign change at the resonance is declined as a pole: {declined:?}"
+    );
     crossings.sort_by(|a, b| b.0.total_cmp(&a.0));
     let (top, bottom) = (crossings[0], crossings[1]);
     printed(top.0, 1.698711, 1e-6, "the upper 1:2 resonance's beta");
@@ -537,4 +553,193 @@ fn the_electronic_circuit_neimark_sacker_curve_matches_matcont() {
     printed(nu, -0.591612, 1e-6, "E0's nu");
     relative(period, 8.793572, 1e-6, "E0's period");
     printed(kappa, 0.822406, 2e-6, "E0's kappa = cos theta");
+}
+
+// ---- Normal-form coefficients of cycle bifurcations (M7 step 5) ----
+
+fn fast_morris_lecar_cycles(nint: usize) -> RunResult {
+    CycleRun {
+        problem: &MorrisLecarFast,
+        model_name: "MLfast".into(),
+        model_source: "MatCont manual 8.4.4".into(),
+        lambda0: vec![0.11047, 0.1],
+        active: 0,
+        u0: vec![0.047222, 0.32564],
+        direction: 0,
+        seed: CycleSeed::Hopf,
+        intervals: nint,
+        coll_points: 4,
+        options: ContinuationOptions { parameter_min: -0.1, parameter_max: 0.15, ..ContinuationOptions::default() },
+        cycle_max_points: Some(60),
+    }
+    .run()
+    .unwrap()
+}
+
+fn circuit_cycles() -> RunResult {
+    CycleRun {
+        problem: &ElectronicCircuit,
+        model_name: "torBPC".into(),
+        model_source: "MatCont manual 8.5.4".into(),
+        lambda0: CIRCUIT_P0.to_vec(),
+        active: NU,
+        u0: vec![0.00125, -0.001, 0.00052502],
+        direction: 0,
+        seed: CycleSeed::Hopf,
+        intervals: 25,
+        coll_points: 4,
+        options: ContinuationOptions { parameter_min: -0.9, parameter_max: -0.5, ..ContinuationOptions::default() },
+        cycle_max_points: Some(120),
+    }
+    .run()
+    .unwrap()
+}
+
+#[test]
+fn the_fold_of_cycles_coefficient_matches_matcont() {
+    // MatCont prints b, Kuznetsov's coefficient (d xi/dt = b xi^2, the
+    // generalised eigenfunction v' - f_x v = f), at the folds of cycles it
+    // locates: -2.334578e-1 on the fast Morris-Lecar (page 87) and 1.788080e-1
+    // on the electronic circuit (page 93; 1.788366e-1 in the reprint on page
+    // 95, MatCont's own spread). Ours is b = -a/h from the extended system's
+    // null vector, recorded on the fold located on the cycle branch.
+    let ml = fast_morris_lecar_cycles(30);
+    let lpc = nearest(&ml, BifurcationKind::FoldCycle, 0.08456948, 0, "fast Morris-Lecar");
+    relative(lpc.normal_form.get("b").expect("b is recorded"), -0.2334578, 1e-5, "the fast Morris-Lecar's b");
+    let circuit = circuit_cycles();
+    let lpc = nearest(&circuit, BifurcationKind::FoldCycle, -0.5844928, NU, "the circuit");
+    relative(lpc.normal_form.get("b").expect("b is recorded"), 0.1788080, 1e-5, "the circuit's b");
+    // A property of the orbit, not the mesh (Delphi's first version was
+    // proportional to NInt^2): twice the intervals, the same b.
+    let fine = fast_morris_lecar_cycles(60);
+    let b60 = nearest(&fine, BifurcationKind::FoldCycle, 0.08456948, 0, "fast Morris-Lecar, 60").normal_form.get("b").unwrap();
+    let b30 = nearest(&ml, BifurcationKind::FoldCycle, 0.08456948, 0, "fast Morris-Lecar").normal_form.get("b").unwrap();
+    relative(b60, b30, 1e-6, "b on 60 intervals against 30");
+}
+
+/// Our period-doubling coefficient (s in [0, 1], int_0^1 |v|^2 = 1) against
+/// the doubled orbit itself: at alpha0 + dalpha with dalpha = -eps^2 c /
+/// (d sigma/d alpha), sigma = ln(-mu) of the critical multiplier along the
+/// branch, the period-2 orbit's antiperiodic part has amplitude eps (1 +
+/// O(eps^2)). Returns c and measured/predicted amplitude at each eps.
+fn doubled_orbit_ratios<P: BifurcationProblem + Copy>(problem: P, pd: &bifurcata::types::CurvePoint, active: usize, other: usize, epsilons: &[f64]) -> (f64, Vec<f64>) {
+    use bifurcata::collocation::{PeriodicOrbitSystem, floquet_multipliers};
+    use bifurcata::cycle_codim2::{CycleCurveKind, start_cycle_curve};
+    use bifurcata::newton::{NewtonOptions, NewtonSolver};
+    let (curve, x0, _) = start_cycle_curve(CycleCurveKind::PeriodDoubling, problem, pd, active, other, 4).unwrap();
+    let c = curve.period_doubling_coefficient(&x0).unwrap().value;
+    let parts = curve.parts(&x0);
+    let (inner, v) = (parts.orbit.clone(), parts.v.clone());
+    let n = problem.state_dim();
+    let t0 = inner[inner.len() - 1];
+    let a0 = pd.lambda[active];
+    let lam = |alpha: f64| {
+        let mut l = pd.lambda.clone();
+        l[active] = alpha;
+        l
+    };
+    let sigma_at = |alpha: f64| {
+        let mut orbit = PeriodicOrbitSystem::new(problem, &lam(alpha), curve.orbit().intervals(), 4).unwrap();
+        orbit.adopt_mesh(curve.orbit().mesh());
+        orbit.set_reference(&inner);
+        let mut x = inner.clone();
+        NewtonSolver::new(NewtonOptions::default()).solve(&orbit, &mut x).unwrap();
+        let (mult, _) = floquet_multipliers(&orbit, &x).unwrap();
+        let mu = mult.iter().min_by(|a, b| ((a.re + 1.0).abs() + a.im.abs()).total_cmp(&((b.re + 1.0).abs() + b.im.abs()))).unwrap();
+        (-mu.re).ln()
+    };
+    let delta = 1e-5;
+    let dsigma = (sigma_at(a0 + delta) - sigma_at(a0 - delta)) / (2.0 * delta);
+    let mut vx = v.clone();
+    vx.push(t0);
+    // The doubled orbit's guess: x then x again, with eps v then -eps v.
+    let tilde = |s: f64| -> (Vec<f64>, Vec<f64>) {
+        let sig = 2.0 * s;
+        if sig <= 1.0 {
+            (curve.orbit().evaluate_at(&inner, sig), curve.orbit().evaluate_at(&vx, sig))
+        } else {
+            let vv: Vec<f64> = curve.orbit().evaluate_at(&vx, sig - 1.0).iter().map(|z| -z).collect();
+            (curve.orbit().evaluate_at(&inner, sig - 1.0), vv)
+        }
+    };
+    let mut ratios = Vec::new();
+    for &eps in epsilons {
+        let dalpha = -eps * eps * c / dsigma;
+        let mut dbl = PeriodicOrbitSystem::new(problem, &lam(a0 + dalpha), 2 * curve.orbit().intervals(), 4).unwrap();
+        let nodes2 = dbl.node_count();
+        let mut y = vec![0.0; n * nodes2 + 1];
+        for k in 0..nodes2 {
+            let (xv, vv) = tilde(dbl.node_time(k));
+            for i in 0..n {
+                y[k * n + i] = xv[i] + eps * vv[i];
+            }
+        }
+        y[n * nodes2] = 2.0 * t0;
+        dbl.set_reference(&y);
+        NewtonSolver::new(NewtonOptions::default()).solve(&dbl, &mut y).unwrap();
+        // The antiperiodic part (y(s) - y(s + 1/2))/2 projected on v~(2s),
+        // over s in [0, 1/2] (where int |v~(2s)|^2 ds = 1/2).
+        let (mut num, m) = (0.0, 800);
+        for q in 0..m {
+            let s = (q as f64 + 0.5) / m as f64 * 0.5;
+            let (ya, yb) = (dbl.evaluate_at(&y, s), dbl.evaluate_at(&y, s + 0.5));
+            let (_, vv) = tilde(s);
+            for i in 0..n {
+                num += 0.5 * (ya[i] - yb[i]) * vv[i] * (0.5 / m as f64);
+            }
+        }
+        ratios.push(num / (0.5 * eps));
+    }
+    (c, ratios)
+}
+
+#[test]
+fn the_period_doubling_coefficient_predicts_the_doubled_orbit() {
+    // The coefficient is tested against what it PREDICTS, not against
+    // another program's number: the amplitude of the period-2 orbit at a
+    // parameter offset. MatCont's printed values (adaptive control
+    // -4.267675e-2 and +4.268472e-2, the circuit -6.068982e-3) do not match
+    // ours in Kuznetsov's convention (c / T^2: -0.30513 and -8.1471) by any
+    // one factor (7.2 and 1342), so they are not used; this is.
+    // The adaptive control is quadratic (C = 0); the circuit is cubic, so it
+    // exercises the third-derivative term too.
+    let cycles = adaptive_control(CycleSeed::Hopf).run().unwrap();
+    let pd = nearest(&cycles, BifurcationKind::PeriodDoubling, 0.6303020, 0, "adaptive control").point.clone();
+    let (c, ratios) = doubled_orbit_ratios(AdaptiveControl, &pd, 0, 1, &[0.04, 0.02, 0.01]);
+    let errors: Vec<f64> = ratios.iter().map(|r| (r - 1.0).abs()).collect();
+    assert!(errors[0] < 2e-3 && errors[2] < 2e-4, "the adaptive control's doubled orbit has the predicted amplitude ({ratios:?}, c = {c})");
+    assert!(errors[1] < errors[0] / 3.0 && errors[2] < errors[1] / 3.0, "and the error falls like eps^2 ({errors:?})");
+    let circuit = circuit_cycles();
+    let pd = nearest(&circuit, BifurcationKind::PeriodDoubling, -0.6146817, NU, "the circuit").point.clone();
+    let (c, ratios) = doubled_orbit_ratios(ElectronicCircuit, &pd, NU, EPSILON, &[0.004, 0.002]);
+    assert!(ratios.iter().all(|r| (r - 1.0).abs() < 5e-4), "the circuit's doubled orbit has the predicted amplitude ({ratios:?}, c = {c})");
+}
+
+#[test]
+fn the_period_doubling_coefficient_is_recorded_and_classified() {
+    // On the cycle branch, in Kuznetsov's convention (c / T^2), with the
+    // classification: the adaptive control's two period doublings are each
+    // other's mirror image (alpha -> -alpha with time reversed), so c flips
+    // sign between them, as MatCont's signs do; negative is supercritical.
+    let cycles = adaptive_control(CycleSeed::Hopf).run().unwrap();
+    let (plus, minus) = (
+        nearest(&cycles, BifurcationKind::PeriodDoubling, 0.6303020, 0, "adaptive control"),
+        nearest(&cycles, BifurcationKind::PeriodDoubling, -0.6303020, 0, "adaptive control"),
+    );
+    let (cp, cm) = (plus.normal_form.get("c").expect("c is recorded"), minus.normal_form.get("c").expect("c is recorded"));
+    let t = plus.point.period;
+    relative(cp, -12.358115 / (t * t), 1e-5, "c at alpha = 0.63, Kuznetsov's convention");
+    relative(cm, -cp, 1e-4, "and the mirror image at -0.63");
+    assert_eq!(plus.classification, bifurcata::types::Classification::Supercritical);
+    assert_eq!(minus.classification, bifurcata::types::Classification::Subcritical);
+    // A property of the orbit: 10, 20 and 40 intervals give the same c.
+    let at = |nint: usize| {
+        let mut run = adaptive_control(CycleSeed::Hopf);
+        run.intervals = nint;
+        let r = run.run().unwrap();
+        nearest(&r, BifurcationKind::PeriodDoubling, 0.6303020, 0, "adaptive control").normal_form.get("c").unwrap()
+    };
+    let (c10, c40) = (at(10), at(40));
+    relative(c10, cp, 1e-6, "c on 10 intervals against 20");
+    relative(c40, cp, 1e-6, "c on 40 intervals against 20");
 }

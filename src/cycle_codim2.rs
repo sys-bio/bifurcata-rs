@@ -61,11 +61,15 @@ use crate::collocation::{MULTIPLIER_CONFIRM_TOL, PeriodicOrbitSystem, TRIVIAL_MU
 use crate::complex::{Complex, cx};
 use crate::condensation::BlockShape;
 use crate::continuation::DefiningSystem;
-use crate::linalg::null_vector;
+use crate::derivatives::FdDirectional;
+use crate::linalg::{Lu, null_vector};
 use crate::matrix::Matrix;
 use crate::newton::NonlinearSystem;
 use crate::problem::BifurcationProblem;
-use crate::types::{BifurcationInfo, BifurcationKind, Confidence, CurvePoint, SolveCode, SolveStatus};
+use crate::types::{BifurcationInfo, BifurcationKind, Classification, Confidence, CurvePoint, SolveCode, SolveStatus};
+
+/// Below this adjoint overlap a coefficient's sign change is a pole.
+const COEFFICIENT_OVERLAP_TOL: f64 = 1e-3;
 
 /// Which bifurcation of cycles a curve follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +119,8 @@ enum Slot {
     AtMinusOne,
     /// Two remaining multipliers with product 1 (a pair on the circle).
     Pair,
+    /// The curve's own normal-form coefficient (CPC, GPD).
+    Coefficient,
 }
 
 /// The parts of a point: the orbit's unknowns (node values with T appended),
@@ -299,8 +305,8 @@ impl<P: BifurcationProblem> CycleCurveSystem<P> {
     fn slots(&self) -> Vec<Slot> {
         use std::f64::consts::PI;
         match self.kind {
-            CycleCurveKind::FoldCycle => vec![Slot::AtMinusOne, Slot::Pair],
-            CycleCurveKind::PeriodDoubling => vec![Slot::AtPlusOne, Slot::Pair, Slot::AtMinusOne],
+            CycleCurveKind::FoldCycle => vec![Slot::AtMinusOne, Slot::Pair, Slot::Coefficient],
+            CycleCurveKind::PeriodDoubling => vec![Slot::AtPlusOne, Slot::Pair, Slot::AtMinusOne, Slot::Coefficient],
             CycleCurveKind::NeimarkSacker => {
                 vec![Slot::Angle(0.0), Slot::Angle(PI), Slot::Angle(2.0 * PI / 3.0), Slot::Angle(PI / 2.0), Slot::AtPlusOne, Slot::AtMinusOne, Slot::Pair]
             }
@@ -311,8 +317,8 @@ impl<P: BifurcationProblem> CycleCurveSystem<P> {
     fn slot_kinds(&self) -> Vec<BifurcationKind> {
         use BifurcationKind as K;
         match self.kind {
-            CycleCurveKind::FoldCycle => vec![K::FoldFlip, K::FoldNeimarkSacker],
-            CycleCurveKind::PeriodDoubling => vec![K::FoldFlip, K::FlipNeimarkSacker, K::Resonance12],
+            CycleCurveKind::FoldCycle => vec![K::FoldFlip, K::FoldNeimarkSacker, K::CuspCycle],
+            CycleCurveKind::PeriodDoubling => vec![K::FoldFlip, K::FlipNeimarkSacker, K::Resonance12, K::GeneralisedFlip],
             CycleCurveKind::NeimarkSacker => {
                 vec![K::Resonance11, K::Resonance12, K::Resonance13, K::Resonance14, K::FoldNeimarkSacker, K::FlipNeimarkSacker, K::DoubleNeimarkSacker]
             }
@@ -344,6 +350,39 @@ impl<P: BifurcationProblem> CycleCurveSystem<P> {
             }
         }
         Ok((mult.iter().zip(&keep).filter(|(_, k)| **k).map(|(z, _)| *z).collect(), trivial))
+    }
+
+    /// The fold-of-cycles coefficient at a point of a fold-of-cycles curve
+    /// ([`fold_cycle_coefficient`], with the curve's own null vector and
+    /// phase reference, which it does not move: it runs inside the test
+    /// functions, at bisection trials too).
+    pub fn fold_cycle_coefficient(&self, x: &[f64]) -> Result<Coefficient, String> {
+        if self.kind != CycleCurveKind::FoldCycle {
+            return Err("the fold-of-cycles coefficient is defined on a fold-of-cycles curve".to_owned());
+        }
+        self.sync_lambda(x);
+        let parts = self.parts(x);
+        fold_cycle_coefficient(&self.orbit.borrow(), &parts.orbit, &parts.v, parts.h)
+    }
+
+    /// The period-doubling coefficient at a point of a period-doubling curve.
+    pub fn period_doubling_coefficient(&self, x: &[f64]) -> Result<Coefficient, String> {
+        if self.kind != CycleCurveKind::PeriodDoubling {
+            return Err("the period-doubling coefficient is defined on a period-doubling curve".to_owned());
+        }
+        self.sync_lambda(x);
+        let parts = self.parts(x);
+        period_doubling_coefficient(&self.orbit.borrow(), &parts.orbit, &parts.v)
+    }
+
+    /// This curve's own coefficient (Delphi's conventions: the fold's a, the
+    /// period doubling's c in unit time), for CPC and GPD.
+    fn coefficient(&self, x: &[f64]) -> Result<Coefficient, String> {
+        match self.kind {
+            CycleCurveKind::FoldCycle => self.fold_cycle_coefficient(x),
+            CycleCurveKind::PeriodDoubling => self.period_doubling_coefficient(x),
+            CycleCurveKind::NeimarkSacker => Err("no coefficient on a Neimark-Sacker curve (CH is not implemented)".to_owned()),
+        }
     }
 
     /// Move the orbit system's parameters to x's.
@@ -627,6 +666,9 @@ impl<P: BifurcationProblem> DefiningSystem for CycleCurveSystem<P> {
         for (i, slot) in self.slots().iter().enumerate() {
             psi[i] = match slot {
                 Slot::Angle(target) => theta - target,
+                // Delphi's convention for the fold (no pole where h = 0, as
+                // b = -a/h has); failing to compute leaves 0, no crossing.
+                Slot::Coefficient => self.coefficient(x).map_or(0.0, |c| c.value),
                 Slot::AtPlusOne => rest.as_deref().map_or(0.0, |r| product(&|z| z - one, r)),
                 Slot::AtMinusOne => rest.as_deref().map_or(0.0, |r| product(&|z| z + one, r)),
                 Slot::Pair => rest.as_deref().map_or(0.0, |r| {
@@ -673,6 +715,30 @@ impl<P: BifurcationProblem> DefiningSystem for CycleCurveSystem<P> {
             }
             return Ok(info);
         }
+        // The coefficient IS the event, so it needs no spectrum; but a sign
+        // change through a POLE (the adjoint losing its overlap with the null
+        // vector, as at a 1:2 resonance) is not a zero.
+        if slot == Slot::Coefficient {
+            let coef = self.coefficient(x).map_err(|e| format!("the coefficient could not be computed at the located point: {e}"))?;
+            if coef.overlap < COEFFICIENT_OVERLAP_TOL {
+                return Err(format!("{name}: the coefficient changed sign through a pole, not a zero (the adjoint overlaps the null vector by {:.3e}): a degeneracy such as a resonance, not a {name}", coef.overlap));
+            }
+            info.confidence = Confidence::Coefficient;
+            info.classification = Classification::Degenerate;
+            let parts = self.parts(x);
+            if self.kind == CycleCurveKind::FoldCycle {
+                info.normal_form.set("a", coef.value);
+                if parts.h.abs() > 1e-8 {
+                    info.normal_form.set("b", -coef.value / parts.h);
+                }
+                info.detail = format!("cusp of cycles: the fold-of-cycles coefficient passes through zero ({:.3e} here), so two folds of cycles meet", coef.value);
+            } else {
+                let t = x[self.index_t()];
+                info.normal_form.set("c", coef.value / (t * t));
+                info.detail = format!("generalised period doubling: the period-doubling coefficient passes through zero ({:.3e} here), so the period doubling changes between super- and subcritical and a fold of the doubled cycles emerges", coef.value);
+            }
+            return Ok(info);
+        }
         let (rest, trivial) = self.remaining_multipliers(x).map_err(|e| format!("the multipliers could not be computed here: {e}"))?;
         if trivial > TRIVIAL_MULTIPLIER_TOL {
             return Err(format!("the trivial multiplier is off by {trivial:.3e}, so the orbit is too poorly resolved to classify anything read off the others"));
@@ -692,7 +758,7 @@ impl<P: BifurcationProblem> DefiningSystem for CycleCurveSystem<P> {
                 }
                 (on_circle.iter().copied().fold(f64::INFINITY, f64::min), "a complex pair on the unit circle")
             }
-            Slot::Angle(_) => unreachable!(),
+            Slot::Angle(_) | Slot::Coefficient => unreachable!(),
         };
         if nearest > MULTIPLIER_CONFIRM_TOL {
             return Err(format!("{name}: the test function changed sign but the nearest remaining multiplier is {nearest:.3e} from where it would have to be, so this is not one"));
@@ -792,76 +858,263 @@ pub fn start_cycle_curve<P: BifurcationProblem>(
         ));
     }
     let inner = &at.raw_x[..nv + 1];
-    let seeded = {
-        let mut orbit = curve.orbit_mut();
-        orbit.set_reference(inner);
-        let mut jac = Matrix::zeros(nv + 1, nv + 1);
-        orbit.jacobian(inner, &mut jac);
-        let ncoll = nv - n;
-        let mut theta = 0.0;
-        let (null, sigma) = match kind {
-            CycleCurveKind::FoldCycle => null_vector(&jac)?,
-            CycleCurveKind::NeimarkSacker => {
-                let (mult, _) = floquet_multipliers(&orbit, inner).map_err(|e| SolveStatus::fail(SolveCode::NotConverged, format!("{what} curve: {e}")))?;
-                let pair = mult
-                    .iter()
-                    .filter(|z| z.im > 1e-6)
-                    .min_by(|a, b| (a.modulus() - 1.0).abs().total_cmp(&(b.modulus() - 1.0).abs()))
-                    .ok_or_else(|| SolveStatus::fail(SolveCode::InvalidInput, format!("{what} curve: no complex pair of multipliers at the located point")))?;
-                theta = pair.im.atan2(pair.re);
-                let (cs, sn) = (theta.cos(), theta.sin());
-                let mut a = Matrix::zeros(2 * nv, 2 * nv);
-                for r in 0..ncoll {
-                    for c in 0..nv {
-                        a[(r, c)] = jac[(r, c)];
-                        a[(ncoll + r, nv + c)] = jac[(r, c)];
-                    }
-                }
-                let (br, bi) = (2 * ncoll, 2 * ncoll + n);
-                for i in 0..n {
-                    // v_re(1) - (cos v_re(0) - sin v_im(0)) = 0
-                    a[(br + i, nv - n + i)] = 1.0;
-                    a[(br + i, i)] -= cs;
-                    a[(br + i, nv + i)] += sn;
-                    // v_im(1) - (sin v_re(0) + cos v_im(0)) = 0
-                    a[(bi + i, 2 * nv - n + i)] = 1.0;
-                    a[(bi + i, i)] -= sn;
-                    a[(bi + i, nv + i)] -= cs;
-                }
-                null_vector(&a)?
-            }
-            CycleCurveKind::PeriodDoubling => {
-                // The collocation rows' x columns, then v(1) + v(0) = 0.
-                let mut a = Matrix::zeros(nv, nv);
-                for r in 0..ncoll {
-                    for c in 0..nv {
-                        a[(r, c)] = jac[(r, c)];
-                    }
-                }
-                for i in 0..n {
-                    a[(ncoll + i, nv - n + i)] = 1.0;
-                    a[(ncoll + i, i)] += 1.0;
-                }
-                null_vector(&a)?
-            }
-        };
-        let mut v = null[..nv].to_vec();
-        let mut v_im = if kind.is_complex() { null[nv..2 * nv].to_vec() } else { Vec::new() };
-        let mut h = if kind.has_h() { null[nv] } else { 0.0 };
-        let im_norm = if kind.is_complex() { orbit.integral_inner(&v_im, &v_im) } else { 0.0 };
-        let norm = (orbit.integral_inner(&v, &v) + im_norm + h * h).sqrt();
-        if norm == 0.0 {
-            return Err(SolveStatus::fail(SolveCode::NotConverged, format!("{what} curve: the null vector came back zero")));
-        }
-        v.iter_mut().chain(v_im.iter_mut()).for_each(|e| *e /= norm);
-        h /= norm;
-        (v, v_im, h, theta, sigma)
-    };
-    let (v, v_im, h, theta, sigma) = seeded;
+    curve.orbit_mut().set_reference(inner);
+    let seed = seed_null_vector(kind, &curve.orbit(), inner).map_err(|e| SolveStatus::fail(e.code, format!("{what} curve: {}", e.detail)))?;
+    let NullSeed { v, v_im, h, theta, sigma } = seed;
     let x0 = if kind.is_complex() {
         curve.pack_complex(&inner[..nv], inner[nv], &v, &v_im, theta, (at.lambda[p], at.lambda[q]))
     } else {
         curve.pack(&inner[..nv], inner[nv], &v, h, at.lambda[p], at.lambda[q])
     };
     Ok((curve, x0, sigma))
+}
+
+/// A null vector seeded at a located bifurcation (see [`start_cycle_curve`]).
+pub(crate) struct NullSeed {
+    pub v: Vec<f64>,
+    pub v_im: Vec<f64>,
+    pub h: f64,
+    pub theta: f64,
+    /// The smallest singular value: near zero at a genuine bifurcation.
+    pub sigma: f64,
+}
+
+/// The null vector of `kind`'s operator at the orbit `inner` (whose phase
+/// reference `orbit` must already hold), scaled to int |v|^2 + h^2 = 1.
+pub(crate) fn seed_null_vector<P: BifurcationProblem>(kind: CycleCurveKind, orbit: &PeriodicOrbitSystem<P>, inner: &[f64]) -> Result<NullSeed, SolveStatus> {
+    let n = orbit.state_dim();
+    let nv = n * orbit.node_count();
+    let mut jac = Matrix::zeros(nv + 1, nv + 1);
+    orbit.jacobian(inner, &mut jac);
+    let ncoll = nv - n;
+    let mut theta = 0.0;
+    let (null, sigma) = match kind {
+        CycleCurveKind::FoldCycle => null_vector(&jac)?,
+        CycleCurveKind::NeimarkSacker => {
+            let (mult, _) = floquet_multipliers(orbit, inner).map_err(|e| SolveStatus::fail(SolveCode::NotConverged, e))?;
+            let pair = mult
+                .iter()
+                .filter(|z| z.im > 1e-6)
+                .min_by(|a, b| (a.modulus() - 1.0).abs().total_cmp(&(b.modulus() - 1.0).abs()))
+                .ok_or_else(|| SolveStatus::fail(SolveCode::InvalidInput, "no complex pair of multipliers at the located point"))?;
+            theta = pair.im.atan2(pair.re);
+            let (cs, sn) = (theta.cos(), theta.sin());
+            let mut a = Matrix::zeros(2 * nv, 2 * nv);
+            for r in 0..ncoll {
+                for c in 0..nv {
+                    a[(r, c)] = jac[(r, c)];
+                    a[(ncoll + r, nv + c)] = jac[(r, c)];
+                }
+            }
+            let (br, bi) = (2 * ncoll, 2 * ncoll + n);
+            for i in 0..n {
+                // v_re(1) - (cos v_re(0) - sin v_im(0)) = 0
+                a[(br + i, nv - n + i)] = 1.0;
+                a[(br + i, i)] -= cs;
+                a[(br + i, nv + i)] += sn;
+                // v_im(1) - (sin v_re(0) + cos v_im(0)) = 0
+                a[(bi + i, 2 * nv - n + i)] = 1.0;
+                a[(bi + i, i)] -= sn;
+                a[(bi + i, nv + i)] -= cs;
+            }
+            null_vector(&a)?
+        }
+        CycleCurveKind::PeriodDoubling => {
+            // The collocation rows' x columns, then v(1) + v(0) = 0.
+            let mut a = Matrix::zeros(nv, nv);
+            for r in 0..ncoll {
+                for c in 0..nv {
+                    a[(r, c)] = jac[(r, c)];
+                }
+            }
+            for i in 0..n {
+                a[(ncoll + i, nv - n + i)] = 1.0;
+                a[(ncoll + i, i)] += 1.0;
+            }
+            null_vector(&a)?
+        }
+    };
+    let mut v = null[..nv].to_vec();
+    let mut v_im = if kind.is_complex() { null[nv..2 * nv].to_vec() } else { Vec::new() };
+    let mut h = if kind.has_h() { null[nv] } else { 0.0 };
+    let im_norm = if kind.is_complex() { orbit.integral_inner(&v_im, &v_im) } else { 0.0 };
+    let norm = (orbit.integral_inner(&v, &v) + im_norm + h * h).sqrt();
+    if norm == 0.0 {
+        return Err(SolveStatus::fail(SolveCode::NotConverged, "the null vector came back zero"));
+    }
+    v.iter_mut().chain(v_im.iter_mut()).for_each(|e| *e /= norm);
+    h /= norm;
+    Ok(NullSeed { v, v_im, h, theta, sigma })
+}
+
+// ---- Normal-form coefficients (step 5) ----------------------------------------
+
+/// A coefficient with the overlap of the adjoint with the null vector it
+/// was normalised by, |<w, v>| / (|w| |v|) with both laid out as residuals:
+/// near zero at a degeneracy (R2, where a period doubling's critical
+/// multiplier becomes double), where the coefficient goes through a POLE,
+/// not a zero, and a sign change of it is not a GPD or a CPC.
+#[derive(Clone, Copy, Debug)]
+pub struct Coefficient {
+    pub value: f64,
+    pub overlap: f64,
+}
+
+/// The fold-of-cycles coefficient at an orbit `inner` (node values and T, on
+/// `orbit`'s mesh, at its parameters, against its phase reference) whose
+/// boundary value problem has the null vector (v, h):
+///
+/// ```text
+/// a = (1/2) <w, -T B(v,v) - 2 h f_x v> / <w, v>
+/// ```
+///
+/// with w the LEFT null vector of the orbit Jacobian, and both vectors laid
+/// out as residuals (collocation rows; zero elsewhere). w indexes residual
+/// rows and carries the quadrature weights, so pairing it with a residual-
+/// shaped v cancels them: pairing it with node values instead made Delphi's
+/// first version proportional to NInt^2 (right sign, clean convergence,
+/// wrong). B(v,v) is `jacobian_directional_derivative` along v applied to v.
+/// Delphi's convention: (v, h) as given (on a curve, int |v|^2 + h^2 = 1);
+/// the sign follows v's orientation.
+pub fn fold_cycle_coefficient<P: BifurcationProblem>(orbit: &PeriodicOrbitSystem<P>, inner: &[f64], v: &[f64], h: f64) -> Result<Coefficient, String> {
+    let n = orbit.state_dim();
+    let nv = n * orbit.node_count();
+    let mut jac = Matrix::zeros(nv + 1, nv + 1);
+    orbit.jacobian(inner, &mut jac);
+    let (w, _) = null_vector(&jac.transpose()).map_err(|e| format!("the left null vector could not be computed: {}", e.detail))?;
+    let t_period = inner[nv];
+    let lambda = orbit.lambda().to_vec();
+    let problem = orbit.problem();
+    let (mut a, mut dav) = (Matrix::zeros(n, n), Matrix::zeros(n, n));
+    let (mut num, mut den, mut vv2, mut ww2, mut row) = (0.0, 0.0, 0.0, 0.0, 0);
+    for j in 0..orbit.intervals() {
+        for c in 0..orbit.collocation_points() {
+            let (xv, _) = orbit.state_at(inner, j, c);
+            let (vv, _) = orbit.state_at(v, j, c);
+            problem.jacobian(&xv, &lambda, &mut a);
+            problem.jacobian_directional_derivative(&xv, &lambda, &vv, &mut dav);
+            for i in 0..n {
+                let bvv: f64 = (0..n).map(|k| dav[(i, k)] * vv[k]).sum();
+                let av: f64 = (0..n).map(|k| a[(i, k)] * vv[k]).sum();
+                num += w[row] * (-t_period * bvv - 2.0 * h * av);
+                den += w[row] * vv[i];
+                vv2 += vv[i] * vv[i];
+                ww2 += w[row] * w[row];
+                row += 1;
+            }
+        }
+    }
+    if den.abs() < 1e-12 {
+        return Err(format!("the adjoint is nearly orthogonal to the null vector ({den:.3e}), so the fold is degenerate and its coefficient is not defined"));
+    }
+    Ok(Coefficient { value: 0.5 * num / den, overlap: den.abs() / (vv2 * ww2).sqrt() })
+}
+
+/// The period-doubling coefficient at an orbit with the antiperiodic null
+/// vector v. Expanding the doubled orbit y = x + e v + e^2 h2 + e^3 h3 with
+/// period T + e^2 T2 (even in e: a period doubling has a Z2 symmetry):
+///
+/// ```text
+/// e^2:  h2' - T f_x h2 = (T/2) B(v,v) + T2 f       h2 periodic
+/// e^3:  h3' - T f_x h3 = T B(v,h2) + (T/6) C(v,v,v) + T2 f_x v   antiperiodic
+/// ```
+///
+/// The second is the ORBIT Jacobian (its T column is -f and its phase row
+/// pins the translation), nonsingular at a period doubling: one solve gives
+/// h2 and T2. The coefficient is the obstruction to the third, whose
+/// antiperiodic operator is singular: c = <w, rhs3> / <w, v> with w its left
+/// null vector, pairing as for the fold. Delphi's derivation and convention.
+pub fn period_doubling_coefficient<P: BifurcationProblem>(orbit: &PeriodicOrbitSystem<P>, inner: &[f64], v: &[f64]) -> Result<Coefficient, String> {
+    let n = orbit.state_dim();
+    let nv = n * orbit.node_count();
+    let ncoll = nv - n;
+    let mut jac = Matrix::zeros(nv + 1, nv + 1);
+    orbit.jacobian(inner, &mut jac);
+    let mut anti = Matrix::zeros(nv, nv);
+    for r in 0..ncoll {
+        for c in 0..nv {
+            anti[(r, c)] = jac[(r, c)];
+        }
+    }
+    for i in 0..n {
+        anti[(ncoll + i, nv - n + i)] = 1.0;
+        anti[(ncoll + i, i)] += 1.0;
+    }
+    let (w, _) = null_vector(&anti.transpose()).map_err(|e| format!("the antiperiodic adjoint could not be computed: {}", e.detail))?;
+    let t_period = inner[nv];
+    let lambda = orbit.lambda().to_vec();
+    let problem = orbit.problem();
+    let fd = FdDirectional::new(problem);
+    let mut dav = Matrix::zeros(n, n);
+    // h2 and T2 from the orbit Jacobian.
+    let mut rhs = vec![0.0; nv + 1];
+    let mut row = 0;
+    for j in 0..orbit.intervals() {
+        for c in 0..orbit.collocation_points() {
+            let (xv, _) = orbit.state_at(inner, j, c);
+            let (vv, _) = orbit.state_at(v, j, c);
+            problem.jacobian_directional_derivative(&xv, &lambda, &vv, &mut dav);
+            for i in 0..n {
+                rhs[row] = 0.5 * t_period * (0..n).map(|k| dav[(i, k)] * vv[k]).sum::<f64>();
+                row += 1;
+            }
+        }
+    }
+    let sol = Lu::new(&jac).and_then(|lu| lu.solve(&rhs)).map_err(|e| format!("the second-order solve failed: {}", e.detail))?;
+    let (h2, t2) = (&sol[..nv], sol[nv]);
+    let mut a = Matrix::zeros(n, n);
+    let (mut num, mut den, mut vv2, mut ww2, mut row) = (0.0, 0.0, 0.0, 0.0, 0);
+    for j in 0..orbit.intervals() {
+        for c in 0..orbit.collocation_points() {
+            let (xv, _) = orbit.state_at(inner, j, c);
+            let (vv, _) = orbit.state_at(v, j, c);
+            let (h2v, _) = orbit.state_at(h2, j, c);
+            problem.jacobian(&xv, &lambda, &mut a);
+            problem.jacobian_directional_derivative(&xv, &lambda, &vv, &mut dav);
+            let cvvv = fd.d3(&xv, &lambda, &vv);
+            for i in 0..n {
+                let bvh: f64 = (0..n).map(|k| dav[(i, k)] * h2v[k]).sum();
+                let av: f64 = (0..n).map(|k| a[(i, k)] * vv[k]).sum();
+                num += w[row] * (t_period * bvh + t_period / 6.0 * cvvv[i] + t2 * av);
+                den += w[row] * vv[i];
+                vv2 += vv[i] * vv[i];
+                ww2 += w[row] * w[row];
+                row += 1;
+            }
+        }
+    }
+    if den.abs() < 1e-12 {
+        return Err(format!("the antiperiodic adjoint is nearly orthogonal to the null vector ({den:.3e}), so the period doubling is degenerate and its coefficient is not defined"));
+    }
+    Ok(Coefficient { value: num / den, overlap: den.abs() / (vv2 * ww2).sqrt() })
+}
+
+/// The fold-of-cycles normal-form coefficient b in Kuznetsov's convention
+/// (Kuznetsov, Govaerts, Doedel, Dhooge 2005; MatCont's): the critical normal
+/// form d xi/dt = b xi^2 in physical time, with the generalised eigenfunction
+/// v' - f_x v = f (that is, our null vector scaled to h = T). From ours,
+/// b = -a / h, which is free of v's orientation and scale. Pinned against
+/// MatCont's printed values (fast Morris-Lecar -0.2334578, the electronic
+/// circuit 0.1788080) to all their digits. Undefined where h = 0 (the
+/// period does not change along the family, as on the Bautin form).
+pub fn fold_cycle_normal_form<P: BifurcationProblem>(orbit: &PeriodicOrbitSystem<P>, inner: &[f64]) -> Result<f64, String> {
+    let seed = seed_null_vector(CycleCurveKind::FoldCycle, orbit, inner).map_err(|e| e.detail)?;
+    if seed.h.abs() < 1e-8 {
+        return Err(format!("h = {:.3e}: the period does not change along the family, so b is not defined", seed.h));
+    }
+    Ok(-fold_cycle_coefficient(orbit, inner, &seed.v, seed.h)?.value / seed.h)
+}
+
+/// The period-doubling normal-form coefficient c in Kuznetsov's convention:
+/// d xi/dt = beta xi + c xi^3 in physical time with int_0^T |v|^2 = 1, which
+/// is ours (s in [0, 1], int_0^1 |v|^2 = 1) divided by T^2 (xi^2 = T eps^2
+/// for the same doubled orbit, and the exponent is per unit time). Ours is
+/// checked against the doubled orbit itself; MatCont's printed values do NOT
+/// match this (factors of 7.2 and 1342 on the adaptive control and the
+/// electronic circuit, not one convention), and that is unresolved.
+/// Negative is supercritical.
+pub fn period_doubling_normal_form<P: BifurcationProblem>(orbit: &PeriodicOrbitSystem<P>, inner: &[f64]) -> Result<f64, String> {
+    let seed = seed_null_vector(CycleCurveKind::PeriodDoubling, orbit, inner).map_err(|e| e.detail)?;
+    let t = inner[inner.len() - 1];
+    Ok(period_doubling_coefficient(orbit, inner, &seed.v)?.value / (t * t))
 }

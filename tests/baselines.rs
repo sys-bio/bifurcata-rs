@@ -371,6 +371,28 @@ fn cycle_models_match_the_delphi_baselines() {
             report.push(format!("{file}: a bifurcation's amplitude differs by {amplitude_gap:.3e} relative"));
             continue;
         }
+        // Delphi did not classify bifurcations on a cycle branch; ours does
+        // where a normal-form coefficient exists (M7 step 5: a period
+        // doubling by the sign of c). Where the baseline says "unknown" ours
+        // is left out of the comparison, and checked here instead: Rossler's
+        // period-doubling cascade runs through stable doubled orbits, so its
+        // first period doubling is supercritical (Delphi's own expectation).
+        let mut classified = Vec::new();
+        for (bo, bb) in ours.branches.iter_mut().zip(&baseline.branches) {
+            for (io, ib) in bo.bifurcations.iter_mut().zip(&bb.bifurcations) {
+                if ib.classification == bifurcata::types::Classification::Unknown {
+                    classified.push((io.kind, io.classification));
+                    io.classification = bifurcata::types::Classification::Unknown;
+                }
+            }
+        }
+        if file.contains("rossler")
+            && !classified.contains(&(bifurcata::types::BifurcationKind::PeriodDoubling, bifurcata::types::Classification::Supercritical))
+        {
+            failures += 1;
+            report.push(format!("{file}: Rossler's period doubling should be supercritical: {classified:?}"));
+            continue;
+        }
         match compare_runs(&ours, &baseline, &locations) {
             Ok(()) if checked > 0 && worst < PERIOD_TOL => {
                 report.push(format!("{file}: ok ({} bifurcations; the period at {checked} points to {worst:.2e})", baseline.total_bifurcations()))

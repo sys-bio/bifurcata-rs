@@ -912,7 +912,7 @@ impl BifurcationProblem for BautinWithPair {
 fn a_fold_neimark_sacker_point_on_a_fold_of_cycles_curve() {
     let (b, m2, nint) = (0.4, 1.0, 20);
     let sys = CycleCurveSystem::new(CycleCurveKind::FoldCycle, BautinWithPair, &[-m2 * m2 / 4.0, m2], 0, 1, nint, 4).unwrap();
-    assert_eq!(sys.test_function_count(), 2, "LPPD and LPNS (the cusp comes with the coefficient)");
+    assert_eq!(sys.test_function_count(), 3, "LPPD, LPNS and the cusp of cycles");
     let (orbit2, period, v2, h) = exact_fold(b, m2, nint);
     let nodes = nint * 4 + 1;
     let (mut orbit, mut v) = (vec![0.0; 6 * nodes], vec![0.0; 6 * nodes]);
@@ -941,4 +941,129 @@ fn a_fold_neimark_sacker_point_on_a_fold_of_cycles_curve() {
     let (kind, m1, m2, detail) = &found[0];
     assert_eq!(*kind, BifurcationKind::FoldNeimarkSacker, "{detail}");
     assert!((m2 - 1.5).abs() < 1e-6 && (m1 + 0.5625).abs() < 1e-6, "at (m1, m2) = (-0.5625, 1.5) exactly: ({m1:.10}, {m2:.10})");
+}
+
+// ---- Normal-form coefficients (step 5) ----
+
+/// Delphi's coefficient a at the exact Bautin fold on `nint` intervals of `m`
+/// points, with v = dx/dr pointing outwards.
+fn bautin_fold_coefficient(b: f64, m2: f64, nint: usize, m: usize) -> f64 {
+    let sys = CycleCurveSystem::new(CycleCurveKind::FoldCycle, BautinPlane { b }, &[-m2 * m2 / 4.0, m2], 0, 1, nint, m).unwrap();
+    let r = (m2 / 2.0).sqrt();
+    let nodes = nint * m + 1;
+    let (mut orbit, mut v) = (vec![0.0; 2 * nodes], vec![0.0; 2 * nodes]);
+    for k in 0..nodes {
+        let t = sys.orbit().node_time(k);
+        let (c, s) = ((2.0 * PI * t).cos(), (2.0 * PI * t).sin());
+        orbit[2 * k] = r * c;
+        orbit[2 * k + 1] = r * s;
+        v[2 * k] = c;
+        v[2 * k + 1] = s;
+    }
+    let x = sys.pack(&orbit, 2.0 * PI / (OMEGA + b * r * r), &v, 0.0, -m2 * m2 / 4.0, m2);
+    sys.fold_cycle_coefficient(&x).unwrap().value
+}
+
+#[test]
+fn the_fold_of_cycles_coefficient_in_closed_form() {
+    // Delphi's suite. In polar form r' = R(r) = m1 r + m2 r^3 - r^5; at the
+    // fold r0 = sqrt(m2/2), (1/2) R''(r0) = -sqrt(2) m2^(3/2), and the orbit
+    // residual is x' - T f, so a carries -T: a = sqrt(2) T m2^(3/2), T =
+    // 2 pi / omega. (h = 0 here: the period does not change along the family,
+    // so Kuznetsov's b = -a/h is not defined and a is the quantity tested.)
+    let predicted = 2f64.sqrt() * 2.0 * PI / OMEGA;
+    let a20 = bautin_fold_coefficient(0.0, 1.0, 20, 4);
+    assert!((a20 / predicted - 1.0).abs() < 1e-6, "at m2 = 1, a = {a20:.10} against sqrt(2) T = {predicted:.10}");
+    // MESH INDEPENDENCE, the load-bearing check: pairing the left null
+    // vector (residual rows, quadrature weights) with node values made
+    // Delphi's first version proportional to NInt^2.
+    for (nint, m, tol) in [(10, 4, 1e-5), (40, 4, 1e-6), (20, 5, 1e-5)] {
+        let a = bautin_fold_coefficient(0.0, 1.0, nint, m);
+        assert!((a / a20 - 1.0).abs() < tol, "and on {nint} intervals of {m} points it is {a:.10}");
+    }
+    // The exponent, which is what makes it a cusp detector (a coefficient
+    // proportional to m2 would also vanish at the Bautin point).
+    let worst = (1..=4)
+        .map(|k| {
+            let m2 = 1.0 / k as f64;
+            (bautin_fold_coefficient(0.0, m2, 20, 4) / (predicted * m2.powf(1.5)) - 1.0).abs()
+        })
+        .fold(0.0, f64::max);
+    assert!(worst < 1e-5, "it follows sqrt(2) T m2^(3/2) over m2 in [1/4, 1] to {worst:.3e}");
+}
+
+/// Delphi's `TCuspCycles`: r' = r [-(r^2 - 1)^3 + al (r^2 - 1) + be],
+/// theta' = omega. With s = r^2 - 1 the cycles are g(s) = -s^3 + al s + be =
+/// 0, the folds g' = 0 (al = 3 s^2, be = -2 s^3, so the LPC curve is exactly
+/// 4 al^3 = 27 be^2) and the cusp g'' = 0 too: s = 0, al = be = 0, on the
+/// orbit of radius exactly 1. The fold coefficient goes like g''(s) = -6s,
+/// changing sign through the cusp. (The Bautin form cannot test this: its
+/// coefficient vanishes only where the cycle does.) Parameters [al, be].
+struct CuspCycles;
+
+impl BifurcationProblem for CuspCycles {
+    fn state_dim(&self) -> usize {
+        2
+    }
+    fn parameter_count(&self) -> usize {
+        2
+    }
+    fn residual(&self, u: &[f64], l: &[f64], r: &mut [f64]) {
+        let ss = u[0] * u[0] + u[1] * u[1] - 1.0;
+        let g = -ss * ss * ss + l[0] * ss + l[1];
+        r[0] = g * u[0] - OMEGA * u[1];
+        r[1] = OMEGA * u[0] + g * u[1];
+    }
+    fn jacobian(&self, u: &[f64], l: &[f64], j: &mut Matrix) {
+        let ss = u[0] * u[0] + u[1] * u[1] - 1.0;
+        let g = -ss * ss * ss + l[0] * ss + l[1];
+        let dg = -3.0 * ss * ss + l[0];
+        *j = Matrix::from_row_major(
+            2,
+            2,
+            &[g + 2.0 * dg * u[0] * u[0], 2.0 * dg * u[0] * u[1] - OMEGA, OMEGA + 2.0 * dg * u[0] * u[1], g + 2.0 * dg * u[1] * u[1]],
+        );
+    }
+}
+
+#[test]
+fn a_cusp_of_cycles_on_a_fold_of_cycles_curve() {
+    // The first (bounded) parameter is be, the second al, as in Delphi.
+    let sys = CycleCurveSystem::new(CycleCurveKind::FoldCycle, CuspCycles, &[0.0, 0.0], 1, 0, 20, 4).unwrap();
+    assert_eq!(sys.test_function_count(), 3, "two multiplier collisions and the cusp");
+    // Start away from the cusp, at s = -0.3, and head towards it.
+    let s0: f64 = -0.3;
+    let r = (1.0 + s0).sqrt();
+    let nodes = sys.orbit().node_count();
+    let (mut orbit, mut v) = (vec![0.0; 2 * nodes], vec![0.0; 2 * nodes]);
+    for k in 0..nodes {
+        let t = sys.orbit().node_time(k);
+        let (c, s) = ((2.0 * PI * t).cos(), (2.0 * PI * t).sin());
+        orbit[2 * k] = r * c;
+        orbit[2 * k + 1] = r * s;
+        v[2 * k] = c;
+        v[2 * k + 1] = s;
+    }
+    let x0 = sys.pack(&orbit, 2.0 * PI / OMEGA, &v, 0.0, -2.0 * s0.powi(3), 3.0 * s0 * s0);
+    assert!(sys.fold_cycle_coefficient(&x0).is_ok(), "the coefficient is computable at s = -0.3");
+    // Fewer, longer steps: the coefficient costs an SVD and a pass of second
+    // derivatives at every point and bisection trial.
+    let opts = ContinuationOptions { parameter_min: -1.0, parameter_max: 1.0, initial_step: 0.04, max_step: 0.08, max_points: 61, ..ContinuationOptions::default() };
+    let mut engine = ContinuationEngine::new(&sys, opts);
+    engine.initialise(&x0, -1).unwrap();
+    engine.run();
+    let branch = engine.into_branch();
+    // al = lambda[0], be = lambda[1].
+    let worst = branch.points.iter().map(|p| (4.0 * p.lambda[0].powi(3) - 27.0 * p.lambda[1].powi(2)).abs()).fold(0.0, f64::max);
+    assert!(worst < 1e-7, "{} points, every one on 4 al^3 = 27 be^2 to {worst:.3e}", branch.points.len());
+    let kinds: Vec<_> = branch.bifurcations.iter().map(|b| (b.kind, b.point.lambda[1], b.point.lambda[0])).collect();
+    let cusp = branch.bifurcations.iter().find(|b| b.kind == BifurcationKind::CuspCycle).unwrap_or_else(|| panic!("a cusp of cycles is detected: {kinds:?}"));
+    assert_eq!(kinds.len(), 1, "and nothing else: {kinds:?}");
+    let p = &cusp.point;
+    assert!(p.lambda[1].abs() < 1e-6, "at be = {:.3e} (exactly 0)", p.lambda[1]);
+    assert!(p.lambda[0].abs() < 1e-4, "and al = {:.3e}", p.lambda[0]);
+    let radius = 0.5 * (p.u_max[0] - p.u_min[0]);
+    assert!((radius - 1.0).abs() < 1e-4, "on an orbit of radius {radius:.8}: an ISOLATED cusp, not the Bautin point where the cycle vanishes too");
+    assert!(cusp.normal_form.get("a").is_some(), "the coefficient is reported with it");
+    assert_eq!(cusp.classification, bifurcata::types::Classification::Degenerate);
 }

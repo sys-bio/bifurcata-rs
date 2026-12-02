@@ -787,6 +787,12 @@ impl<P: BifurcationProblem> DefiningSystem for PeriodicOrbitCurve<P> {
             TF_LPC => {
                 info.kind = BifurcationKind::FoldCycle;
                 info.detail = format!("fold of cycles: the branch turns in the parameter, period {period:.6}");
+                // Kuznetsov's (and MatCont's) b; absent where it is undefined.
+                self.sync_lambda(x);
+                if let Ok(b) = crate::cycle_codim2::fold_cycle_normal_form(&self.orbit.borrow(), self.inner(x)) {
+                    info.normal_form.set("b", b);
+                    info.detail.push_str(&format!(", normal-form coefficient b = {b:.6e}"));
+                }
             }
             TF_PD => {
                 let nearest = others().map(|z| (z + cx(1.0, 0.0)).modulus()).fold(f64::INFINITY, f64::min);
@@ -796,6 +802,14 @@ impl<P: BifurcationProblem> DefiningSystem for PeriodicOrbitCurve<P> {
                 info.kind = BifurcationKind::PeriodDoubling;
                 info.normal_form.set("multiplierDistance", nearest);
                 info.detail = format!("period doubling: a multiplier is at -1 to {nearest:.3e}; the doubled orbit has period {:.6}", 2.0 * period);
+                // Kuznetsov's c (negative: supercritical, the doubled cycle
+                // stable where it appears).
+                self.sync_lambda(x);
+                if let Ok(c) = crate::cycle_codim2::period_doubling_normal_form(&self.orbit.borrow(), self.inner(x)) {
+                    info.normal_form.set("c", c);
+                    info.classification = if c < 0.0 { crate::types::Classification::Supercritical } else { crate::types::Classification::Subcritical };
+                    info.detail.push_str(&format!(", normal-form coefficient c = {c:.6e} ({})", if c < 0.0 { "supercritical" } else { "subcritical" }));
+                }
             }
             TF_NS => {
                 // A COMPLEX pair on the unit circle. The product also vanishes

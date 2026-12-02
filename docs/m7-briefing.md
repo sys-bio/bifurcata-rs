@@ -309,3 +309,28 @@ control loop reports R2 at both of MatCont's points (alpha = 0 to 1e-7).
 Open: LPPD and PDNS have no positive case (a constant block reaches -1
 only doubly); three guards unreached (listed in CLAUDE.md); a 7-state test
 problem costs about 0.2 s a point, for step 6 to look at.
+
+**Step 5** (this commit). The normal-form coefficients of the fold of
+cycles and the period doubling, with CPC and GPD on the curves and the
+coefficients recorded on cycle-branch points (decision 8). Mesh
+independence first: the fold coefficient to 2e-7 (30 against 60
+intervals), the period-doubling one to 1e-8 (10, 20, 40). Conventions
+pinned (decision 1, risk 2) from Kuznetsov's published normalisations
+(his lecture slides, LC2.pdf, pp. 9-16):
+- fold of cycles, b = -a/h: MatCont's printed -0.2334578 (fast
+  Morris-Lecar) and 0.1788080 (circuit) to all digits; Delphi's closed
+  form for a (sqrt(2) T m2^(3/2), with its exponent) on the Bautin form;
+- period doubling, c = c_ours / T^2: checked against the doubled orbit it
+  predicts, measured/predicted amplitude 0.99861, 0.99965, 0.99991 at
+  eps = 0.04, 0.02, 0.01 (adaptive control, error falling like eps^2) and
+  to 2e-4 on the cubic circuit. MatCont's printed PD coefficients do NOT
+  agree with this by any one factor (7.2 and 1342): unresolved, recorded,
+  not used.
+A pole guard declines a coefficient sign change where the adjoint loses its
+overlap with the null vector: both of the adaptive control loop's R2 points
+(overlaps 7.8e-7, 7.4e-6). Delphi's cusp of cycles at be = 0 on the unit
+orbit. Rossler's first PD classified supercritical (the cycle baseline
+test now checks that; Delphi's baseline said "unknown"). 11 mutations, all
+caught (the C-term factor only by the cubic circuit). Open: the NS
+coefficient (step 8); the CPC function's cost (an SVD per evaluation: one
+test went from 11 s to 26 s), for step 6.
