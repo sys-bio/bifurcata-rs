@@ -57,14 +57,15 @@
 
 use std::cell::{Cell, RefCell};
 
-use crate::collocation::{PeriodicOrbitSystem, floquet_multipliers};
+use crate::collocation::{MULTIPLIER_CONFIRM_TOL, PeriodicOrbitSystem, TRIVIAL_MULTIPLIER_TOL, floquet_multipliers, signed_geometric_mean, trivial_index};
+use crate::complex::{Complex, cx};
 use crate::condensation::BlockShape;
 use crate::continuation::DefiningSystem;
 use crate::linalg::null_vector;
 use crate::matrix::Matrix;
 use crate::newton::NonlinearSystem;
 use crate::problem::BifurcationProblem;
-use crate::types::{BifurcationInfo, BifurcationKind, CurvePoint, SolveCode, SolveStatus};
+use crate::types::{BifurcationInfo, BifurcationKind, Confidence, CurvePoint, SolveCode, SolveStatus};
 
 /// Which bifurcation of cycles a curve follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +102,19 @@ impl CycleCurveKind {
     fn null_blocks(&self) -> usize {
         1 + usize::from(self.is_complex())
     }
+}
+
+/// What a test-function slot watches.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Slot {
+    /// theta minus this (a strong resonance on a Neimark-Sacker curve).
+    Angle(f64),
+    /// A remaining multiplier at +1.
+    AtPlusOne,
+    /// A remaining multiplier at -1.
+    AtMinusOne,
+    /// Two remaining multipliers with product 1 (a pair on the circle).
+    Pair,
 }
 
 /// The parts of a point: the orbit's unknowns (node values with T appended),
@@ -277,6 +291,59 @@ impl<P: BifurcationProblem> CycleCurveSystem<P> {
         }
         orbit[n * self.nodes] = x[self.index_t()];
         CurveParts { orbit, v, v_im, h: self.index_h().map_or(0.0, |i| x[i]), theta: self.index_theta().map_or(0.0, |i| x[i]) }
+    }
+
+    /// The test-function slots of this kind of curve, in order (Delphi's,
+    /// plus R2 on a period-doubling curve, which MatCont reports: a second
+    /// multiplier joining the critical one at -1).
+    fn slots(&self) -> Vec<Slot> {
+        use std::f64::consts::PI;
+        match self.kind {
+            CycleCurveKind::FoldCycle => vec![Slot::AtMinusOne, Slot::Pair],
+            CycleCurveKind::PeriodDoubling => vec![Slot::AtPlusOne, Slot::Pair, Slot::AtMinusOne],
+            CycleCurveKind::NeimarkSacker => {
+                vec![Slot::Angle(0.0), Slot::Angle(PI), Slot::Angle(2.0 * PI / 3.0), Slot::Angle(PI / 2.0), Slot::AtPlusOne, Slot::AtMinusOne, Slot::Pair]
+            }
+        }
+    }
+
+    /// What each slot reports.
+    fn slot_kinds(&self) -> Vec<BifurcationKind> {
+        use BifurcationKind as K;
+        match self.kind {
+            CycleCurveKind::FoldCycle => vec![K::FoldFlip, K::FoldNeimarkSacker],
+            CycleCurveKind::PeriodDoubling => vec![K::FoldFlip, K::FlipNeimarkSacker, K::Resonance12],
+            CycleCurveKind::NeimarkSacker => {
+                vec![K::Resonance11, K::Resonance12, K::Resonance13, K::Resonance14, K::FoldNeimarkSacker, K::FlipNeimarkSacker, K::DoubleNeimarkSacker]
+            }
+        }
+    }
+
+    /// The Floquet multipliers at x with the trivial one (nearest +1) and the
+    /// critical one (nearest +1 again for a fold, nearest -1 for a period
+    /// doubling) or pair (nearest exp(+-i theta)) removed: what a second
+    /// bifurcation would have to show up in. With the trivial multiplier's
+    /// error.
+    pub fn remaining_multipliers(&self, x: &[f64]) -> Result<(Vec<Complex>, f64), String> {
+        self.sync_lambda(x);
+        let parts = self.parts(x);
+        let (mult, trivial) = floquet_multipliers(&self.orbit.borrow(), &parts.orbit)?;
+        let mut keep = vec![true; mult.len()];
+        keep[trivial_index(&mult)] = false;
+        let one = cx(1.0, 0.0);
+        let (ct, st) = (parts.theta.cos(), parts.theta.sin());
+        let wanted = if self.kind.is_complex() { 2 } else { 1 };
+        for _ in 0..wanted {
+            let distance = |z: Complex| match self.kind {
+                CycleCurveKind::FoldCycle => (z - one).modulus(),
+                CycleCurveKind::PeriodDoubling => (z + one).modulus(),
+                CycleCurveKind::NeimarkSacker => (z - cx(ct, st)).modulus().min((z - cx(ct, -st)).modulus()),
+            };
+            if let Some(k) = (0..mult.len()).filter(|&k| keep[k]).min_by(|&a, &b| distance(mult[a]).total_cmp(&distance(mult[b]))) {
+                keep[k] = false;
+            }
+        }
+        Ok((mult.iter().zip(&keep).filter(|(_, k)| **k).map(|(z, _)| *z).collect(), trivial))
     }
 
     /// Move the orbit system's parameters to x's.
@@ -531,19 +598,113 @@ impl<P: BifurcationProblem> DefiningSystem for CycleCurveSystem<P> {
         }
     }
 
-    /// No codimension-2 points yet (M7 step 4).
     fn test_function_count(&self) -> usize {
-        0
+        self.slots().len()
     }
 
-    fn test_functions(&self, _x: &[f64], _tau: &[f64], _psi: &mut [f64]) {}
-
-    fn test_function_kind(&self, _i: usize) -> BifurcationKind {
-        BifurcationKind::None
+    /// The strong resonances are the angle itself (an unknown, solved for);
+    /// the collisions are products over the multipliers left once the trivial
+    /// one and the critical one (or pair) are removed: leaving the critical
+    /// one in would make its own collision vanish all along the curve, and an
+    /// identically zero test function hangs the engine. A poorly resolved
+    /// orbit (trivial multiplier off by more than 1e-4) leaves them at zero,
+    /// the safe direction: no crossing is reported. Must not move the phase
+    /// references: this runs at every bisection trial too.
+    fn test_functions(&self, x: &[f64], _tau: &[f64], psi: &mut [f64]) {
+        psi.iter_mut().for_each(|v| *v = 0.0);
+        let theta = self.index_theta().map_or(0.0, |i| x[i]);
+        let rest = match self.remaining_multipliers(x) {
+            Ok((rest, trivial)) if trivial <= TRIVIAL_MULTIPLIER_TOL => Some(rest),
+            _ => None,
+        };
+        let one = cx(1.0, 0.0);
+        let product = |f: &dyn Fn(Complex) -> Complex, rest: &[Complex]| {
+            if rest.is_empty() {
+                return 0.0;
+            }
+            signed_geometric_mean(rest.iter().fold(one, |p, z| p * f(*z)), rest.len())
+        };
+        for (i, slot) in self.slots().iter().enumerate() {
+            psi[i] = match slot {
+                Slot::Angle(target) => theta - target,
+                Slot::AtPlusOne => rest.as_deref().map_or(0.0, |r| product(&|z| z - one, r)),
+                Slot::AtMinusOne => rest.as_deref().map_or(0.0, |r| product(&|z| z + one, r)),
+                Slot::Pair => rest.as_deref().map_or(0.0, |r| {
+                    if r.len() < 2 {
+                        return 0.0;
+                    }
+                    let (mut p, mut k) = (one, 0);
+                    for a in 0..r.len() {
+                        for b in a + 1..r.len() {
+                            p *= r[a] * r[b] - one;
+                            k += 1;
+                        }
+                    }
+                    signed_geometric_mean(p, k)
+                }),
+            };
+        }
     }
 
-    fn process_singularity(&self, _i: usize, _x: &[f64], _tau: &[f64]) -> Result<BifurcationInfo, String> {
-        Err("no codimension-2 points are detected on a cycle curve yet".to_owned())
+    fn test_function_kind(&self, i: usize) -> BifurcationKind {
+        self.slot_kinds().get(i).copied().unwrap_or(BifurcationKind::None)
+    }
+
+    fn process_singularity(&self, i: usize, x: &[f64], _tau: &[f64]) -> Result<BifurcationInfo, String> {
+        let (slots, kinds) = (self.slots(), self.slot_kinds());
+        let (slot, kind) = match (slots.get(i), kinds.get(i)) {
+            (Some(s), Some(k)) => (*s, *k),
+            _ => return Err(format!("unknown test function index {i}")),
+        };
+        let mut info = BifurcationInfo { point: self.decode(x), kind, ..Default::default() };
+        info.normal_form.set("period", x[self.index_t()]);
+        let name = kind.abbreviation();
+        // A resonance needs no confirming from the spectrum: the angle is an
+        // unknown, solved for, and its reaching the value IS the event.
+        if let Slot::Angle(_) = slot {
+            let theta = x[self.index_theta().unwrap()];
+            info.confidence = Confidence::Coefficient;
+            info.normal_form.set("theta", theta);
+            info.detail = format!("{name}: the Neimark-Sacker angle reaches {theta:.10}, where the orbit and the torus born from it are in resonance");
+            match kind {
+                BifurcationKind::Resonance11 => info.detail.push_str(". The critical pair collides at +1 here, so the Neimark-Sacker system is degenerate and the curve beyond this point means nothing"),
+                BifurcationKind::Resonance12 => info.detail.push_str(". The critical pair collides at -1 here, which is a period doubling: the curve should be continued as one beyond this point"),
+                _ => {}
+            }
+            return Ok(info);
+        }
+        let (rest, trivial) = self.remaining_multipliers(x).map_err(|e| format!("the multipliers could not be computed here: {e}"))?;
+        if trivial > TRIVIAL_MULTIPLIER_TOL {
+            return Err(format!("the trivial multiplier is off by {trivial:.3e}, so the orbit is too poorly resolved to classify anything read off the others"));
+        }
+        // A sign change is necessary, not sufficient: a multiplier must be
+        // where the test function says. A pair must be COMPLEX and on the unit
+        // circle: a real pair mu, 1/mu zeroes the same product (the cycle
+        // analogue of a neutral saddle).
+        let one = cx(1.0, 0.0);
+        let (nearest, what) = match slot {
+            Slot::AtPlusOne => (rest.iter().map(|z| (*z - one).modulus()).fold(f64::INFINITY, f64::min), "a second multiplier at +1"),
+            Slot::AtMinusOne => (rest.iter().map(|z| (*z + one).modulus()).fold(f64::INFINITY, f64::min), "a second multiplier at -1"),
+            Slot::Pair => {
+                let on_circle: Vec<f64> = rest.iter().filter(|z| z.im.abs() > 1e-6).map(|z| (z.modulus() - 1.0).abs()).collect();
+                if on_circle.iter().filter(|d| **d < MULTIPLIER_CONFIRM_TOL).count() < 2 {
+                    return Err(format!("{name}: the test function changed sign but no complex pair of the remaining multipliers is on the unit circle; a real pair mu, 1/mu does this too and is not a bifurcation"));
+                }
+                (on_circle.iter().copied().fold(f64::INFINITY, f64::min), "a complex pair on the unit circle")
+            }
+            Slot::Angle(_) => unreachable!(),
+        };
+        if nearest > MULTIPLIER_CONFIRM_TOL {
+            return Err(format!("{name}: the test function changed sign but the nearest remaining multiplier is {nearest:.3e} from where it would have to be, so this is not one"));
+        }
+        info.confidence = Confidence::Spectrum;
+        info.normal_form.set("trivialMultiplierError", trivial);
+        info.normal_form.set("multiplierDistance", nearest);
+        if let Some(it) = self.index_theta() {
+            info.normal_form.set("theta", x[it]);
+        }
+        info.detail = format!("{name}: {what} to {nearest:.3e} while the critical {} is already there", if self.kind.is_complex() { "pair" } else { "multiplier" });
+        Ok(info)
     }
 
     /// The orbit as a cycle branch reports it (u at t = 0, the range of each

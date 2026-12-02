@@ -345,6 +345,27 @@ sync never breaks its implementation.
   against the orbit itself, whose derivative jumps at mesh points: 8.4e-7
   there with everything else below 1e-8, so starts are checked block by
   block.
+- **Codimension-2 points on the cycle curves** (M7 step 4): the strong
+  resonances R1-R4 are theta itself (an unknown); the collisions LPPD,
+  LPNS, PDNS, NSNS are products over the multipliers left once the trivial
+  and the critical one (or pair) are removed, confirmed from the spectrum
+  (a pair must be complex and on the unit circle). Plus MatCont's R2 on a
+  period-doubling curve (a second multiplier at -1), which Delphi lacked:
+  the adaptive control loop reports it at both of MatCont's points. Delphi's
+  suite had no POSITIVE case of a collision; ours builds exact ones from
+  decoupled transverse blocks whose growth is tied to the curve's
+  parameter (LPNS at W = 0.4 and NSNS at W = 0.2 on `TNSExact`, LPNS at
+  m2 = 1.5 on the Bautin fold, plus a real pair whose product passes
+  through 1, declined). LPPD and PDNS have no such case: a constant block
+  reaches -1 only doubly. Guards no test reaches (mutation-tested): the
+  pair's "complex" filter (a real pair is already off the circle unless it
+  sits at +-1 together, degenerate), the trivial-multiplier gate on a curve
+  (no poorly resolved orbit here), and the confirmation distance (the
+  collision products are real, so a sign change puts a multiplier exactly
+  there). **Slow at 7 states**: `TNSExact` plus two blocks (21 unknowns per
+  node) takes about 0.2 s a point at ten intervals, about ten Jacobian
+  and factorisation passes a point (13 ms and 24 ms at twenty intervals):
+  for step 6 (performance) to look at.
 - **`CurveRun` bounds only its first parameter.** The catalytic oscillator's
   fold curve runs off to k -> infinity while q2 levels out, so it ends only
   at the point limit. A range for the second parameter is worth adding.

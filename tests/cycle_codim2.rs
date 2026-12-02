@@ -760,3 +760,185 @@ fn a_neimark_sacker_curve_from_one_located_on_a_cycle_branch() {
         assert!((theta - 2.0 * PI * last.lambda[1]).abs() < 1e-8, "direction {direction}: theta = 2 pi W ({theta:.10})");
     }
 }
+
+// ---- Codimension-2 points on the curves ----
+
+/// `NsExact` plus two more decoupled transverse blocks whose growth is tied
+/// to W, so that along the Neimark-Sacker curve (a = 0, theta = 2 pi W) a
+/// second multiplier event happens at an EXACT place: a scalar z' = (W -
+/// 0.4) z (multiplier exp(2 pi (W - 0.4)), at +1 when W = 0.4: LPNS), and a
+/// pair (p, q)' = (W - 0.2)(p, q) + 0.7 J (p, q) (on the unit circle when
+/// W = 0.2, at angle 1.4 pi, clear of the critical pair: NSNS). Delphi's
+/// suite has no positive case of any collision: only the resonances and
+/// the absence of false positives.
+struct NsExactPlus;
+
+impl BifurcationProblem for NsExactPlus {
+    fn state_dim(&self) -> usize {
+        7
+    }
+    fn parameter_count(&self) -> usize {
+        2
+    }
+    fn residual(&self, u: &[f64], l: &[f64], r: &mut [f64]) {
+        NsExact.residual(&u[..4], l, &mut r[..4]);
+        let w = l[1];
+        r[4] = (w - 0.4) * u[4];
+        r[5] = (w - 0.2) * u[5] - 0.7 * u[6];
+        r[6] = 0.7 * u[5] + (w - 0.2) * u[6];
+    }
+    fn jacobian(&self, u: &[f64], l: &[f64], j: &mut Matrix) {
+        let mut inner = Matrix::zeros(4, 4);
+        NsExact.jacobian(&u[..4], l, &mut inner);
+        *j = Matrix::zeros(7, 7);
+        for a in 0..4 {
+            for b in 0..4 {
+                j[(a, b)] = inner[(a, b)];
+            }
+        }
+        let w = l[1];
+        j[(4, 4)] = w - 0.4;
+        j[(5, 5)] = w - 0.2;
+        j[(5, 6)] = -0.7;
+        j[(6, 5)] = 0.7;
+        j[(6, 6)] = w - 0.2;
+    }
+}
+
+/// The exact Neimark-Sacker point of `NsExactPlus` at W = 0.3 (the extra
+/// blocks are zero on the orbit and in the null vector).
+fn exact_ns_plus(sys: &CycleCurveSystem<NsExactPlus>, nint: usize) -> Vec<f64> {
+    let nodes = nint * 4 + 1;
+    let (w, s) = (0.3, 1.0 / 2f64.sqrt());
+    let theta = 2.0 * PI * w;
+    let (mut orbit, mut vre, mut vim) = (vec![0.0; 7 * nodes], vec![0.0; 7 * nodes], vec![0.0; 7 * nodes]);
+    for k in 0..nodes {
+        let t = k as f64 / (nint * 4) as f64;
+        let phi = theta * t;
+        orbit[7 * k] = (2.0 * PI * t).cos();
+        orbit[7 * k + 1] = (2.0 * PI * t).sin();
+        vre[7 * k + 2] = s * phi.cos();
+        vre[7 * k + 3] = s * phi.sin();
+        vim[7 * k + 2] = s * phi.sin();
+        vim[7 * k + 3] = -s * phi.cos();
+    }
+    sys.pack_complex(&orbit, 2.0 * PI, &vre, &vim, theta, (0.0, w))
+}
+
+#[test]
+fn codimension_two_points_on_a_neimark_sacker_curve() {
+    // The resonances have exact locations (theta = 2 pi W): R4 at W = 1/4,
+    // R3 at 1/3, R2 at 1/2; and the built-in collisions LPNS at 0.4 and NSNS
+    // at 0.2. Which are crossed depends on the direction, so the test runs
+    // both ways and asks that each one reported is where it must be, that
+    // the ones in reach are all reported, and that nothing else is.
+    // Ten intervals: 21 unknowns per node make this the costliest system in
+    // the suite (37 ms a Newton iteration at twenty), and the exact locations
+    // depend on theta, not on the mesh.
+    let sys = CycleCurveSystem::new(CycleCurveKind::NeimarkSacker, NsExactPlus, &[0.0, 0.3], 0, 1, 10, 4).unwrap();
+    assert_eq!(sys.test_function_count(), 7, "four strong resonances and three collisions");
+    let opts = ContinuationOptions { parameter_min: -1.0, parameter_max: 1.0, initial_step: 0.02, max_step: 0.1, max_points: 30, ..ContinuationOptions::default() };
+    let mut seen = Vec::new();
+    for direction in [1, -1] {
+        let x0 = exact_ns_plus(&sys, 10);
+        let mut engine = ContinuationEngine::new(&sys, opts.clone());
+        engine.initialise(&x0, direction).unwrap();
+        engine.run();
+        let branch = engine.into_branch();
+        for b in &branch.bifurcations {
+            seen.push((b.kind, b.point.lambda[1]));
+        }
+    }
+    let exact = |k: BifurcationKind| match k {
+        BifurcationKind::Resonance14 => Some(0.25),
+        BifurcationKind::Resonance13 => Some(1.0 / 3.0),
+        BifurcationKind::Resonance12 => Some(0.5),
+        BifurcationKind::FoldNeimarkSacker => Some(0.4),
+        BifurcationKind::DoubleNeimarkSacker => Some(0.2),
+        _ => None,
+    };
+    for (kind, w) in &seen {
+        let target = exact(*kind).unwrap_or_else(|| panic!("nothing else is reported, but {kind:?} at W = {w}: {seen:?}"));
+        assert!((w - target).abs() < 1e-6, "{kind:?} at W = {w:.10}, exactly {target:.10}");
+    }
+    for kind in [BifurcationKind::Resonance14, BifurcationKind::Resonance13, BifurcationKind::FoldNeimarkSacker, BifurcationKind::DoubleNeimarkSacker] {
+        assert!(seen.iter().any(|(k, _)| *k == kind), "{kind:?} is reported: {seen:?}");
+    }
+}
+
+/// The twisted Bautin form plus a decoupled rotating pair whose growth is
+/// tied to m2: (u, v)' = (m2 - 1.5)(u, v) + 0.9 J (u, v). Along the fold of
+/// cycles (m1 = -m2^2/4) the pair is on the unit circle at m2 = 1.5 exactly:
+/// a fold-Neimark-Sacker point (LPNS) at (m1, m2) = (-0.5625, 1.5). And a
+/// saddle block (r, s)' = ((m2 - 1.2) + 0.5 r, (m2 - 1.2) - 0.5 s): a REAL
+/// pair whose product passes through 1 at m2 = 1.2 with neither multiplier
+/// near the circle, which zeroes the same test function and must be
+/// declined (the cycle analogue of a neutral saddle).
+struct BautinWithPair;
+
+impl BifurcationProblem for BautinWithPair {
+    fn state_dim(&self) -> usize {
+        6
+    }
+    fn parameter_count(&self) -> usize {
+        2
+    }
+    fn residual(&self, u: &[f64], l: &[f64], r: &mut [f64]) {
+        BautinPlane { b: 0.4 }.residual(&u[..2], l, &mut r[..2]);
+        r[2] = (l[1] - 1.5) * u[2] - 0.9 * u[3];
+        r[3] = 0.9 * u[2] + (l[1] - 1.5) * u[3];
+        r[4] = (l[1] - 1.2 + 0.5) * u[4];
+        r[5] = (l[1] - 1.2 - 0.5) * u[5];
+    }
+    fn jacobian(&self, u: &[f64], l: &[f64], j: &mut Matrix) {
+        let mut inner = Matrix::zeros(2, 2);
+        BautinPlane { b: 0.4 }.jacobian(&u[..2], l, &mut inner);
+        *j = Matrix::zeros(6, 6);
+        for a in 0..2 {
+            for b in 0..2 {
+                j[(a, b)] = inner[(a, b)];
+            }
+        }
+        j[(2, 2)] = l[1] - 1.5;
+        j[(2, 3)] = -0.9;
+        j[(3, 2)] = 0.9;
+        j[(3, 3)] = l[1] - 1.5;
+        j[(4, 4)] = l[1] - 1.2 + 0.5;
+        j[(5, 5)] = l[1] - 1.2 - 0.5;
+    }
+}
+
+#[test]
+fn a_fold_neimark_sacker_point_on_a_fold_of_cycles_curve() {
+    let (b, m2, nint) = (0.4, 1.0, 20);
+    let sys = CycleCurveSystem::new(CycleCurveKind::FoldCycle, BautinWithPair, &[-m2 * m2 / 4.0, m2], 0, 1, nint, 4).unwrap();
+    assert_eq!(sys.test_function_count(), 2, "LPPD and LPNS (the cusp comes with the coefficient)");
+    let (orbit2, period, v2, h) = exact_fold(b, m2, nint);
+    let nodes = nint * 4 + 1;
+    let (mut orbit, mut v) = (vec![0.0; 6 * nodes], vec![0.0; 6 * nodes]);
+    for k in 0..nodes {
+        orbit[6 * k..6 * k + 2].copy_from_slice(&orbit2[2 * k..2 * k + 2]);
+        v[6 * k..6 * k + 2].copy_from_slice(&v2[2 * k..2 * k + 2]);
+    }
+    let x0 = sys.pack(&orbit, period, &v, h, -m2 * m2 / 4.0, m2);
+    // m1 falls as m2 rises: direction -1 in m1 heads towards m2 = 1.5.
+    let opts = ContinuationOptions { parameter_min: -2.25, parameter_max: -0.0625, initial_step: 0.05, max_step: 0.1, max_points: 40, ..ContinuationOptions::default() };
+    let (mut found, declined) = (Vec::new(), std::rc::Rc::new(std::cell::RefCell::new(Vec::new())));
+    for direction in [1, -1] {
+        let mut engine = ContinuationEngine::new(&sys, opts.clone());
+        let sink = std::rc::Rc::clone(&declined);
+        engine.on_declined(move |d| sink.borrow_mut().push((d.kind, d.detail.clone())));
+        engine.initialise(&x0, direction).unwrap();
+        engine.run();
+        found.extend(engine.into_branch().bifurcations.into_iter().map(|i| (i.kind, i.point.lambda[0], i.point.lambda[1], i.detail)));
+    }
+    let declined = declined.borrow();
+    assert!(
+        declined.iter().any(|(k, d)| *k == BifurcationKind::FoldNeimarkSacker && d.contains("real pair")),
+        "the real pair's product passing through 1 is declined: {declined:?}"
+    );
+    assert_eq!(found.len(), 1, "one codimension-2 point on the curve: {found:?}");
+    let (kind, m1, m2, detail) = &found[0];
+    assert_eq!(*kind, BifurcationKind::FoldNeimarkSacker, "{detail}");
+    assert!((m2 - 1.5).abs() < 1e-6 && (m1 + 0.5625).abs() < 1e-6, "at (m1, m2) = (-0.5625, 1.5) exactly: ({m1:.10}, {m2:.10})");
+}

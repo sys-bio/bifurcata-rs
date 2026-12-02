@@ -968,7 +968,7 @@ pub fn floquet_multipliers<P: BifurcationProblem>(orbit: &PeriodicOrbitSystem<P>
 }
 
 /// The index of the multiplier nearest 1: the trivial one.
-fn trivial_index(mult: &[Complex]) -> usize {
+pub(crate) fn trivial_index(mult: &[Complex]) -> usize {
     (0..mult.len()).min_by(|&a, &b| (mult[a] - cx(1.0, 0.0)).modulus().total_cmp(&(mult[b] - cx(1.0, 0.0)).modulus())).unwrap_or(0)
 }
 
@@ -976,7 +976,7 @@ fn trivial_index(mult: &[Complex]) -> usize {
 /// geometric mean, which neither overflows nor underflows and keeps the zeros
 /// and sign changes, all a test function needs. A product of conjugate pairs
 /// is real; any imaginary part is round-off.
-fn signed_geometric_mean(p: Complex, k: usize) -> f64 {
+pub(crate) fn signed_geometric_mean(p: Complex, k: usize) -> f64 {
     let magnitude = p.modulus();
     if k == 0 || magnitude == 0.0 {
         return 0.0;
@@ -1031,9 +1031,9 @@ const TF_NS: usize = 2;
 const TF_BPC: usize = 3;
 
 /// The trivial multiplier's error above which the others are not trusted.
-const TRIVIAL_MULTIPLIER_TOL: f64 = 1e-4;
+pub(crate) const TRIVIAL_MULTIPLIER_TOL: f64 = 1e-4;
 /// How near -1 / +1 / the unit circle a multiplier must be to confirm.
-const MULTIPLIER_CONFIRM_TOL: f64 = 1e-3;
+pub(crate) const MULTIPLIER_CONFIRM_TOL: f64 = 1e-3;
 
 // ---- Mesh adaptation (section 7.3) --------------------------------------------
 

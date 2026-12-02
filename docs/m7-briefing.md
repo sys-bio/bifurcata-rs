@@ -243,3 +243,69 @@ under it.
    at last (an M6 follow-up).
 10. **torBPC's unperturbed system has a branch point of cycles** (manual
    8.5.4): that is why MatCont adds epsilon. Use the perturbed system.
+
+## Progress
+
+One entry per step, written when the step ends: what was done, what it was
+checked against (with the numbers), and what was left open. The detail of
+each finding is in `CLAUDE.md` ("Numerical facts") and the step's commit.
+
+**Step 0** (commit ca85549). MatCont's electronic circuit `torBPC` (manual
+8.5.4) on an M6 cycle branch, in `tests/matcont_cycles.rs`. The Hopf point
+to the printed six decimals (nu = -0.589286), l1 to 1e-5; on the cycle
+branch LPC, NS and PD in that order at nu = -0.5844928, -0.5957506,
+-0.6146817 (ours within 5e-9 of each), periods 8.411855, 8.861103,
+9.256846 to 1e-6. The first Neimark-Sacker on a real model: requiring four
+multipliers on the circle instead of two passed every earlier test. Open:
+past MatCont's 50 points our branch runs on to nu ~ -0.76 with poorly
+resolved orbits and further PD/LPC pairs nothing checks.
+
+**Step 1** (commit 632c451). `src/cycle_codim2.rs`: `CycleCurveSystem`,
+the fold of cycles as an extended system (x and v interleaved per node, so
+condensation applies with 4 border columns); an analytic block Jacobian
+through `BifurcationProblem::jacobian`, with two new defaulted trait methods
+(`jacobian_directional_derivative`, `jacobian_parameter_derivative`) for
+libroadrunner_nitro's exact Jacobian; `start_fold_cycle_curve` from a
+located fold, no re-solve. Located cycle bifurcations now carry their
+`mesh`. Checked against the Bautin closed form AND a twisted variant with
+h = dT/dr nonzero (Delphi's has h = 0, so cannot see h): residual order 4,
+the curve to m1 = -m2^2/4 at 1e-8, amplitude 1e-7, period 1e-6, both
+directions from a located fold. 19 mutations, all caught (the mesh and
+phase-reference survivors needed a non-uniform-mesh start and a reference
+check). Open: the curve does not adapt its mesh (nor did Delphi's).
+
+**Step 2** (commit fd9334e). The period-doubling curve: no h, v(1) =
+-v(0), no phase row for v; `start_cycle_curve(kind, ...)` seeds the
+antiperiodic null vector. Rossler's PD from a trajectory followed in
+(c, a): at the far end an independently computed multiplier is at -1 to
+1e-8. MatCont's adaptive control PD loop: its two printed 1:2 resonances
+are points on the curve at alpha = 0 (pinned by Newton on the extended
+system plus alpha = 0): beta 1.6987107 and 0.67827831, periods 4.8418351
+and 9.0583182, against 1.698711, 0.6782783, 4.841835, 9.058318. Deviation:
+the start is not re-solved (orbit block 9.6e-9 against Delphi's 5e-13).
+
+**Step 3** (commit 8a35c4e). The Neimark-Sacker curve: 3n per node,
+theta an unknown, v(1) = exp(i theta) v(0), a row pinning the complex null
+vector's phase against a reference that follows the curve; the seed takes
+theta from the multipliers first. Delphi's `TNSExact` to a = 0 at 1e-12
+and theta = 2 pi W at 1e-9 (at theta = 0.6 pi; a reversed rotation fails
+the residual). MatCont's `torBPC` NS curve to its point E0, compared at
+MatCont's own epsilon = -6e-6 (the curve is steep there: kappa moves 2.2e-3
+between -6e-6 and 0): nu -0.5916122804, period 8.7935725, kappa 0.8224046
+against -0.591612, 8.793572, 0.822406. The first NS curve on a model in
+this library or Delphi. Starts are checked block by block (the orbit's own
+phase row is 8.4e-7 there). All 8 NS mutations caught after a test that the
+null vector's reference follows the curve; 9 step 1-2 mutations re-run on
+the rewritten code, all caught.
+
+**Step 4** (this commit). Codimension-2 points on the three curves:
+LPPD, LPNS on a fold-of-cycles curve; LPPD, PDNS and MatCont's R2 on a
+period-doubling curve; R1-R4, LPNS, PDNS, NSNS on a Neimark-Sacker curve,
+each collision confirmed from the spectrum. Delphi's strong resonances at
+their exact W; built positive cases for collisions Delphi never tested
+(LPNS at W = 0.4 and NSNS at W = 0.2 on `TNSExact` plus decoupled blocks,
+LPNS at m2 = 1.5 on the Bautin fold, a real pair declined); the adaptive
+control loop reports R2 at both of MatCont's points (alpha = 0 to 1e-7).
+Open: LPPD and PDNS have no positive case (a constant block reaches -1
+only doubly); three guards unreached (listed in CLAUDE.md); a 7-state test
+problem costs about 0.2 s a point, for step 6 to look at.

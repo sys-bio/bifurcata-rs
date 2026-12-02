@@ -433,7 +433,11 @@ fn the_adaptive_control_period_doubling_curve_matches_matcont() {
     let pd = nearest(&cycles, BifurcationKind::PeriodDoubling, 0.6303020, 0, "adaptive control cycles");
     let (curve, x0, sigma) = start_cycle_curve(CycleCurveKind::PeriodDoubling, AdaptiveControl, &pd.point, 0, 1, 4).unwrap();
     assert!(sigma < 1e-6, "a genuine period doubling ({sigma:.3e})");
-    let opts = ContinuationOptions { parameter_min: -1.5, parameter_max: 1.5, max_points: 400, detect_bifurcations: false, ..ContinuationOptions::default() };
+    // Detection on: each crossing must also be REPORTED as a 1:2 resonance
+    // (M7 step 4: a second multiplier joining the critical one at -1; this
+    // system has three, so the remaining one is exactly -exp(-alpha T) and
+    // crosses -1 at alpha = 0), and nothing else is.
+    let opts = ContinuationOptions { parameter_min: -1.5, parameter_max: 1.5, max_points: 400, ..ContinuationOptions::default() };
     let mut crossings = Vec::new();
     for direction in [1, -1] {
         let mut engine = ContinuationEngine::new(&curve, opts.clone());
@@ -450,6 +454,11 @@ fn the_adaptive_control_period_doubling_curve_matches_matcont() {
                 let guess: Vec<f64> = prev.iter().zip(&now).map(|(a, b)| a + f * (b - a)).collect();
                 let x = pin_on_curve(&curve, &guess, ip, 0.0);
                 crossings.push((x[curve.index_q()], x[curve.index_t()]));
+                let reported: Vec<_> = engine.branch().bifurcations.iter().map(|b| (b.kind, b.point.lambda[0], b.point.lambda[1])).collect();
+                assert_eq!(reported.len(), 1, "direction {direction}: one codimension-2 point up to alpha = 0: {reported:?}");
+                let (kind, alpha, beta) = reported[0];
+                assert_eq!(kind, BifurcationKind::Resonance12, "direction {direction}: a 1:2 resonance");
+                assert!(alpha.abs() < 1e-7 && (beta - x[curve.index_q()]).abs() < 1e-6, "direction {direction}: located at alpha = 0 ({alpha:.3e}), beta {beta:.8} (pinned {:.8})", x[curve.index_q()]);
                 break;
             }
             prev = now;
