@@ -402,6 +402,32 @@ sync never breaks its implementation.
     cycles (`TCuspCycles`) reports CPC at be = 0 on the unit orbit. The CPC
     function costs an SVD per evaluation: the Bautin-with-pair test went
     from 11 s to 26 s, for step 6.
+- **Performance of the cycle curves** (M7 step 6), MEASURED first with a
+  counting `DefiningSystem` wrapper: Jacobian assembly is cheap (4-5 ms at
+  865 unknowns); the time is in the solves and in the coefficient's SVD.
+  - The coefficients' left null vectors now come from ONE dense LU of the
+    bordered matrix [J q; v^T 0] and a transposed solve (q the
+    coefficient's own denominator vector, so it fails exactly where the
+    coefficient is undefined), not an SVD: 124 ms to 6.7 ms at 486
+    unknowns; the CPC test from 26 s to 8 s. Every coefficient test still
+    holds (MatCont's b to 1e-5, the doubled orbit, the pole guard).
+  - `Matrix::mul_vec`/`mul_transpose_vec` and Newton's row scaling use
+    column slices (`col_slice`), not element indexing: 3.0 to 0.72 ms at
+    865; same summation order, so bit-identical (no baseline moved).
+  - Condensation on the extended systems: 1.2x at 20 intervals, 1.6x at 40
+    (fast Morris-Lecar fold curve: 12.5 against 15.4, 42.3 against 66.4
+    ms/point, the same curve either way); little at 21 unknowns per node
+    on 10 intervals (wide blocks), where one Newton iteration is about
+    25 ms (factorisation 11.6).
+  - **wasm, timed at last** (an M6 follow-up), release builds, the fast
+    Morris-Lecar: a 60-point cycle branch on 30 intervals 0.31 s under
+    Node's WASI against 0.45-0.5 s native; its 30-point fold-of-cycles
+    curve with detection 0.58-0.64 s against 0.49-0.52 s. Identical
+    results to ten digits on both. Not a problem for the browser. (The
+    bench crate lives outside the repo; it is a `wasm32-wasip1` binary run
+    by `node:wasi`.)
+  - Not done: reusing the corrector's factorisation for the tangent (it
+    would change every branch's points slightly, baselines included).
 - **`CurveRun` bounds only its first parameter.** The catalytic oscillator's
   fold curve runs off to k -> infinity while q2 levels out, so it ends only
   at the point limit. A range for the second parameter is worth adding.
@@ -443,9 +469,11 @@ websim (M5) was a prototype: the focus is the library.
 
 Small M6 follow-ups, to fit in where convenient:
 
-- **time the cycle solves in wasm** (the briefing's risk 8; never measured);
+- ~~time the cycle solves in wasm~~: done in M7 step 6 (about native
+  speed; see "Performance of the cycle curves");
 - the **Jacobian assembly** dominates a cycle step now (17 ms at n = 8 on
-  40 intervals), not the factorisation.
+  40 intervals), not the factorisation. (On the M7 curves it is the other
+  way round: the solves dominate.)
 
 Small M4 follow-ups, to fit in where convenient:
 

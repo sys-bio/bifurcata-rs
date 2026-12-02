@@ -334,3 +334,30 @@ test now checks that; Delphi's baseline said "unknown"). 11 mutations, all
 caught (the C-term factor only by the cubic circuit). Open: the NS
 coefficient (step 8); the CPC function's cost (an SVD per evaluation: one
 test went from 11 s to 26 s), for step 6.
+
+**Step 6** (this commit). Performance, measured before anything changed
+(a counting `DefiningSystem` wrapper, timings of each linear-algebra piece;
+probes removed afterwards). Assembly was cheap; the cost was the
+coefficients' SVD and the solves.
+- Left null vectors for the coefficients by one dense LU of a bordered
+  matrix and a transposed solve instead of an SVD: 124 ms to 6.7 ms at 486
+  unknowns; the CPC-detecting test 26 s to 8 s; `matcont_cycles` 21 s to
+  13 s. All coefficient tests unchanged (MatCont's b to 1e-5, the doubled
+  orbit, the pole guard).
+- Column slices in `Matrix::mul_vec`, `mul_transpose_vec` and Newton's row
+  scaling: 3.0 to 0.72 ms at 865 unknowns, bit-identical (no baseline
+  moved).
+- Condensation on the extended systems measured: 1.2x at 20 intervals and
+  1.6x at 40 on the fast Morris-Lecar fold curve (12.5 against 15.4, 42.3
+  against 66.4 ms/point), the same curve either way (decision 4).
+- **wasm timed** (the M6 follow-up): release, `wasm32-wasip1` under Node's
+  WASI, the fast Morris-Lecar: 60-point cycle branch 0.31 s (native
+  0.45-0.5 s), 30-point fold-of-cycles curve with detection 0.58-0.64 s
+  (native 0.49-0.52 s), identical results to ten digits. Not a problem.
+4 mutations: 3 caught (one only by the full suite, through M4's fold-curve
+test); the survivor replaces the bordered matrix's border column with e_0,
+which also works whenever J is singular (q is there so the bordered matrix
+is nonsingular wherever the coefficient is defined). Open: reusing the
+corrector's factorisation for the tangent (would move every branch's
+points slightly, baselines included); a 21-unknowns-per-node curve still
+costs about 100 ms a point, dominated by the condensed factorisation.

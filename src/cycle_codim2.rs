@@ -960,6 +960,52 @@ pub struct Coefficient {
     pub overlap: f64,
 }
 
+/// The left null vector w of a (nearly) singular square `a` whose right null
+/// vector `v` is known, by ONE dense LU of the bordered matrix
+/// M = [a q; v^T 0] and a transposed solve M^T (w, s) = (0, 1), instead of an
+/// SVD (124 ms against a few at 486 unknowns, M7 step 6). M is nonsingular
+/// when <w, q> != 0, and q is the coefficient's own denominator vector, so it
+/// fails exactly where the coefficient is undefined. Since a^T w = -s v and
+/// v spans the kernel, s vanishes to the singularity's accuracy. Returned
+/// with unit length (the coefficients pair w twice, so its scale and sign
+/// cancel).
+fn left_null_vector(a: &Matrix, v: &[f64], q: &[f64]) -> Result<Vec<f64>, String> {
+    let n = a.rows();
+    let mut m = Matrix::zeros(n + 1, n + 1);
+    for j in 0..n {
+        m.col_slice_mut(j)[..n].copy_from_slice(a.col_slice(j));
+        m[(n, j)] = v[j];
+    }
+    m.col_slice_mut(n)[..n].copy_from_slice(q);
+    let mut e = vec![0.0; n + 1];
+    e[n] = 1.0;
+    let y = Lu::new(&m).and_then(|lu| lu.solve_transpose(&e)).map_err(|e| format!("the left null vector could not be computed: {}", e.detail))?;
+    let mut w = y[..n].to_vec();
+    let norm = w.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if norm == 0.0 || !norm.is_finite() {
+        return Err("the left null vector came back zero".to_owned());
+    }
+    w.iter_mut().for_each(|x| *x /= norm);
+    Ok(w)
+}
+
+/// v at the collocation points, laid out as a residual (zero in the rows
+/// that are not collocation rows): the vector a left null vector is paired
+/// with, so that the quadrature weights it carries cancel.
+fn residual_layout<P: BifurcationProblem>(orbit: &PeriodicOrbitSystem<P>, v: &[f64], len: usize) -> Vec<f64> {
+    let n = orbit.state_dim();
+    let mut q = vec![0.0; len];
+    let mut row = 0;
+    for j in 0..orbit.intervals() {
+        for c in 0..orbit.collocation_points() {
+            let (vv, _) = orbit.state_at(v, j, c);
+            q[row..row + n].copy_from_slice(&vv);
+            row += n;
+        }
+    }
+    q
+}
+
 /// The fold-of-cycles coefficient at an orbit `inner` (node values and T, on
 /// `orbit`'s mesh, at its parameters, against its phase reference) whose
 /// boundary value problem has the null vector (v, h):
@@ -981,7 +1027,9 @@ pub fn fold_cycle_coefficient<P: BifurcationProblem>(orbit: &PeriodicOrbitSystem
     let nv = n * orbit.node_count();
     let mut jac = Matrix::zeros(nv + 1, nv + 1);
     orbit.jacobian(inner, &mut jac);
-    let (w, _) = null_vector(&jac.transpose()).map_err(|e| format!("the left null vector could not be computed: {}", e.detail))?;
+    let mut vh = v.to_vec();
+    vh.push(h);
+    let w = left_null_vector(&jac, &vh, &residual_layout(orbit, v, nv + 1))?;
     let t_period = inner[nv];
     let lambda = orbit.lambda().to_vec();
     let problem = orbit.problem();
@@ -1040,7 +1088,7 @@ pub fn period_doubling_coefficient<P: BifurcationProblem>(orbit: &PeriodicOrbitS
         anti[(ncoll + i, nv - n + i)] = 1.0;
         anti[(ncoll + i, i)] += 1.0;
     }
-    let (w, _) = null_vector(&anti.transpose()).map_err(|e| format!("the antiperiodic adjoint could not be computed: {}", e.detail))?;
+    let w = left_null_vector(&anti, v, &residual_layout(orbit, v, nv)).map_err(|e| format!("the antiperiodic adjoint: {e}"))?;
     let t_period = inner[nv];
     let lambda = orbit.lambda().to_vec();
     let problem = orbit.problem();

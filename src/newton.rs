@@ -255,8 +255,8 @@ impl NewtonSolver {
             // function and its gradient stay consistent.
             system.jacobian(x, &mut j);
             for col in 0..n {
-                for row in 0..n {
-                    j[(row, col)] /= typical_f[row];
+                for (a, t) in j.col_slice_mut(col).iter_mut().zip(&typical_f) {
+                    *a /= t;
                 }
             }
 
