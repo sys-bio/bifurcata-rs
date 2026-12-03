@@ -255,17 +255,24 @@ browser.
 
 ### From the command line
 
-```
-cargo run --features antimony --bin bifurcata -- run model.ant --param k1 --range 0:2 -o out.json
+The models used here are in `models/` (Antimony, each with a comment saying
+what it shows and what is known about it):
+
+```text
 cargo run --bin bifurcata -- run brusselator          # a built-in model
 cargo run --bin bifurcata -- models                   # list the built-in models
+cargo run --features antimony --bin bifurcata -- run models/selkov.ant --param v0 --range 0.02:1.2 -o out.json
 cargo run --bin bifurcata -- compare out.json baseline.json
-cargo run --features antimony --bin bifurcata -- curve lorenz84.ant --param F --param2 G --type hopf --range 1:2.2 --switch
-cargo run --features antimony --bin bifurcata -- cycles selkov.ant --param v0 --range 0.02:1.2 --max-points 150
-cargo run --features antimony --bin bifurcata -- cycles rossler.ant --param c --range 2:4 --seed trajectory
-cargo run --features antimony --bin bifurcata -- curve rossler.ant --param c --param2 a --type pd --range 2:4 --seed trajectory
-cargo run --features antimony --bin bifurcata -- diagram pp2.ant --param p1 --range 0:1 --start 0,0 --depth 3 --cycles
+cargo run --features antimony --bin bifurcata -- run models/edelstein.ant --param _CSUM0 --range 0.2:3
+cargo run --features antimony --bin bifurcata -- curve models/lorenz84.ant --param F --param2 G --type hopf --range 1:2.2 --switch
+cargo run --features antimony --bin bifurcata -- cycles models/selkov.ant --param v0 --range 0.02:1.2 --max-points 150
+cargo run --features antimony --bin bifurcata -- cycles models/rossler.ant --param c --range 2:4 --seed trajectory
+cargo run --features antimony --bin bifurcata -- curve models/rossler.ant --param c --param2 a --type pd --range 2:4 --seed trajectory
+cargo run --features antimony --bin bifurcata -- diagram models/pp2.ant --param p1 --range 0:1 --start 0,0 --depth 3 --cycles
 ```
+
+(`_CSUM0` is edelstein's conserved total, E + C, continued like any other
+parameter. The Rossler period-doubling curve takes about 15 s.)
 
 `run` starts from the model's steady state (or `--start v1,v2,...`) and
 continues in both directions (`--direction +`, `-` or `both`). A model with a
@@ -317,137 +324,52 @@ Exit codes: 0 finished (a diagram closed, or reached the depth asked for),
 (partial, not an error), 2 continuation failed, 3 no starting point, 4 model
 error, 5 `compare` found a mismatch.
 
-### An Antimony model, from Rust
+### From Rust: the examples
 
 ```toml
 [dependencies]
-bifurcata = { git = "https://github.com/sys-bio/bifurcata-rs", features = ["antimony"] }
+bifurcata = { git = "https://github.com/sys-bio/bifurcata-rs" }   # features = ["antimony"] for .ant models
 ```
 
-```rust
-use bifurcata::antimony::AntimonyProblem;
-use bifurcata::continuation::ContinuationOptions;
-use bifurcata::run::EquilibriumRun;
+`examples/` has a small program for each part of the library, each printing
+what it finds beside the value known for it (a closed form, or MatCont's
+printed result). All but the last use hand-coded models, so they need no
+model files and no Antimony; `cargo test` builds them all.
 
-let problem = AntimonyProblem::parse(model_text)?;
-let lambda0 = problem.parameter_values();
-let run = EquilibriumRun {
-    problem: &problem,
-    model_name: "tyson".into(),
-    model_source: "tyson.ant".into(),
-    u0: problem.find_steady_state(&lambda0)?,
-    active: problem.parameter_index("m").unwrap(),
-    lambda0,
-    direction: 0, // both
-    options: ContinuationOptions { parameter_min: 0.0, parameter_max: 2.0, ..Default::default() },
-}
-.run()?;
-for branch in &run.branches {
-    for b in &branch.bifurcations {
-        println!("{} at m = {}", b.kind.abbreviation(), b.point.lambda[run.meta.active_parameter_indices[0]]);
-    }
-}
+| Example | Shows |
+|---|---|
+| `equilibria` | A branch stepped one point at a time (`ContinuationEngine::step`), its stability, and a Hopf point with its first Lyapunov coefficient and classification (the Brusselator: exact values) |
+| `branch_switching` | Your own `BifurcationProblem`; `EquilibriumRun::run_switching` onto the other branch at each branch point (PP2 against its closed forms) |
+| `two_parameter_curves` | `CurveRun`: fold and Hopf curves in two parameters, with the cusp, Bogdanov-Takens and generalised Hopf points and their coefficients; `find_seed` and `run_from` to start from a point of your choosing (MatCont's catalytic oscillator, to its six printed decimals) |
+| `periodic_orbits` | Cycles grown from a Hopf point and stepped one orbit at a time with their Floquet multipliers; a cycle branch reached from a simulated trajectory instead (`CycleRun`, `CycleSeed`) |
+| `cycle_curves` | `CycleCurveRun`: a fold of cycles followed in two parameters, with its normal-form coefficient (MatCont's fast Morris-Lecar); `PeriodDoubling` and `NeimarkSacker` work the same way |
+| `diagram` | The automatic diagram (`DiagramRun`), stepped as a front end would step it, the tree read back, written as `bifurcata/1` JSON (PP2: six branches of equilibria and one of cycles) |
+| `antimony` | An Antimony model from `models/`, conservation laws found and reduced automatically, a conserved total continued as a parameter (needs `--features antimony`) |
+
+```text
+cargo run --example equilibria
+cargo run --features antimony --example antimony
 ```
 
-### A two-parameter curve, from Rust
-
-```rust
-use bifurcata::run::{CurveKind, CurveRun};
-
-let curve = CurveRun {
-    problem: &problem,
-    model_name: "lorenz84".into(),
-    model_source: "lorenz84.ant".into(),
-    u0: problem.find_steady_state(&lambda0)?,
-    active: problem.parameter_index("F").unwrap(), // the seed run's parameter; bounded
-    second: problem.parameter_index("G").unwrap(), // free along the curve
-    lambda0,
-    direction: 0,
-    kind: CurveKind::Hopf, // or CurveKind::Fold
-    switch: true,          // also the fold curves through each ZH and BT
-    options: ContinuationOptions { parameter_min: 1.0, parameter_max: 2.2, ..Default::default() },
-}
-.run()?;
-// Every point of every branch is a Hopf point (or, beyond a BT, a neutral
-// saddle); the codimension-2 points are in each branch's `bifurcations`,
-// with their normal forms (`c` at a cusp, `a` and `b` at a BT).
-```
-
-A branch of periodic orbits the same way:
-
-```rust
-use bifurcata::run::{CycleRun, CycleSeed};
-
-let cycles = CycleRun {
-    problem: &problem,
-    model_name: "selkov".into(),
-    model_source: "selkov.ant".into(),
-    u0: problem.find_steady_state(&lambda0)?, // or the trajectory's start
-    active: problem.parameter_index("v0").unwrap(),
-    lambda0,
-    direction: 0,
-    seed: CycleSeed::Hopf, // or CycleSeed::trajectory()
-    intervals: 20,
-    coll_points: 4,
-    options: ContinuationOptions { parameter_min: 0.02, parameter_max: 1.2, ..Default::default() },
-    cycle_max_points: Some(150), // the cycle branch only
-}
-.run()?;
-// Each point is an orbit: `period`, `u_min` and `u_max` per state; the
-// folds, period doublings and Neimark-Sacker points are in `bifurcations`.
-```
-
-`CycleCurveRun` does the same for a bifurcation of cycles: its `cycles`
-field is a `CycleRun`, and `kind` is `CycleCurveKind::FoldCycle`,
-`PeriodDoubling` or `NeimarkSacker`.
-
-An automatic diagram:
-
-```rust
-use bifurcata::diagram::DiagramOptions;
-use bifurcata::run::DiagramRun;
-
-let run = DiagramRun {
-    problem: &problem,
-    model_name: "pp2".into(),
-    model_source: "pp2.ant".into(),
-    lambda0,
-    active: problem.parameter_index("p1").unwrap(),
-    u0: vec![0.0, 0.0],
-    options: ContinuationOptions { parameter_min: 0.0, parameter_max: 1.0, ..Default::default() },
-    diagram: DiagramOptions { max_depth: 3, follow_cycles: true, ..Default::default() },
-};
-let result = run.run()?; // or run.run_until(|d| /* your clock */ false)
-// Each branch's `parent_id` and `origin_bifurcation_id` give the tree;
-// `result.meta.message` says what stopped it.
-
-// Or step it yourself, drawing it as it grows:
-let mut diagram = run.start()?;
-while diagram.step() == bifurcata::diagram::DiagramStatus::Running {
-    if let Some(branch) = diagram.current_branch() {
-        // draw branch.points.last()
-    }
-}
-let result = run.finish(diagram)?;
-```
-
-`CurveRun::find_seed` and `run_from` split the run in two, so a front end can
-start a curve from a point the user picked. The curve systems themselves
-(`codim2::FoldCurveSystem`, `codim2::HopfCurveSystem`) are `DefiningSystem`s
-like the equilibrium curve, and can be stepped one point at a time with
-`ContinuationEngine`.
+The runs (`EquilibriumRun`, `CurveRun`, `CycleRun`, `CycleCurveRun`,
+`DiagramRun`) return owned plain data, `RunResult`: the branches, each with
+its points and its located bifurcations, and the run's metadata. Each curve
+system (`EquilibriumCurve`, `codim2::FoldCurveSystem`,
+`codim2::HopfCurveSystem`, `collocation::PeriodicOrbitCurve`, ...) is a
+`DefiningSystem` that `ContinuationEngine` steps one point at a time.
 
 ### Your own equations, step by step
 
 Implement `BifurcationProblem` (the parameter derivative defaults to finite
-differences), then drive the engine yourself — one point per `step()`:
+differences), then drive the engine yourself — one point per `step()`. This
+one is compiled and run by `cargo test`, as a doctest:
 
 ```rust
 use bifurcata::continuation::{ContinuationEngine, ContinuationOptions};
 use bifurcata::equilibrium::EquilibriumCurve;
 use bifurcata::matrix::Matrix;
 use bifurcata::problem::BifurcationProblem;
-use bifurcata::types::StepResult;
+use bifurcata::types::{BifurcationKind, StepResult};
 
 /// du/dt = λ + u − u³: an S-shaped curve with two folds.
 struct Cubic;
@@ -464,16 +386,20 @@ impl BifurcationProblem for Cubic {
     }
 }
 
-let options = ContinuationOptions { parameter_min: -1.0, parameter_max: 1.0, ..Default::default() };
-let curve = EquilibriumCurve::new(Cubic, &[-1.0], 0, &options)?;
-let x0 = curve.pack(&[-1.3247179572447460], -1.0); // the equilibrium at λ = −1
-let mut engine = ContinuationEngine::new(curve, options);
-engine.initialise(&x0, 1)?; // +1: increasing λ
-while engine.step() == StepResult::Ok {
-    // engine.branch().last_point() is the newest point: draw it here
-}
-for b in &engine.branch().bifurcations {
-    println!("{} at λ = {:.6}", b.kind.abbreviation(), b.point.lambda[0]); // the folds at ±2/(3√3)
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let options = ContinuationOptions { parameter_min: -1.0, parameter_max: 1.0, ..Default::default() };
+    let curve = EquilibriumCurve::new(Cubic, &[-1.0], 0, &options)?;
+    let x0 = curve.pack(&[-1.3247179572447460], -1.0); // the equilibrium at λ = −1
+    let mut engine = ContinuationEngine::new(curve, options);
+    engine.initialise(&x0, 1)?; // +1: increasing λ
+    while engine.step() == StepResult::Ok {
+        // engine.branch().points.last() is the newest point: draw it here
+    }
+    let folds: Vec<f64> = engine.branch().bifurcations.iter().filter(|b| b.kind == BifurcationKind::Fold).map(|b| b.point.lambda[0]).collect();
+    println!("folds at λ = {folds:?}"); // ±2/(3√3) = ±0.3849
+    assert_eq!(folds.len(), 2);
+    assert!(folds.iter().all(|l| (l.abs() - 2.0 / 27f64.sqrt()).abs() < 1e-6));
+    Ok(())
 }
 ```
 
@@ -489,7 +415,7 @@ record as JSON, as written in a run's `run.options`.
 
 ## Building and testing
 
-```
+```text
 cargo test                                    # the core library
 cargo test --features antimony                # plus Antimony models (fetches websim)
 cargo check --target wasm32-unknown-unknown   # the browser build

@@ -15,6 +15,11 @@ websim-model = { git = "https://github.com/sys-bio/websim", optional = true }
 [features]
 antimony = ["dep:websim-model"]
 
+# Run with `cargo run --features antimony --example antimony`.
+[[example]]
+name = "antimony"
+required-features = ["antimony"]
+
 # Optimised even in debug builds, overflow checks and debug assertions kept:
 # the periodic-orbit tests factor matrices of a few hundred rows thousands of
 # times (our own LU in linalg.rs), which took 80-90 s unoptimised against

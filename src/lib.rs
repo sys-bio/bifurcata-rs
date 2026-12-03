@@ -43,3 +43,9 @@ pub mod runspec;
 pub mod serialise;
 pub mod test_problems;
 pub mod types;
+
+/// The README's Rust code, compiled and run as doctests, so what it shows
+/// cannot drift from the library. Exists only under `cargo test`.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;

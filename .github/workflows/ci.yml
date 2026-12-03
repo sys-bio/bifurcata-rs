@@ -22,6 +22,18 @@ jobs:
       - name: Tests
         run: cargo test --all-targets
 
+      # --all-targets leaves the doctests out: the README's Rust code is one.
+      - name: Doctests (the README's code)
+        run: cargo test --doc
+
+      # Built by --all-targets, run here: an example that compiles but fails
+      # at run time (a start that no longer converges, say) fails the build.
+      - name: Examples
+        run: |
+          for e in equilibria branch_switching two_parameter_curves periodic_orbits cycle_curves diagram; do
+            cargo run --quiet --example "$e" > /dev/null
+          done
+
       - name: Clippy (warnings are errors)
         run: cargo clippy --all-targets -- -D warnings
 
@@ -30,6 +42,9 @@ jobs:
       # closed-form PP2 and Lab 2 tests run.
       - name: Tests with the antimony feature
         run: cargo test --all-targets --features antimony
+
+      - name: The Antimony example
+        run: cargo run --quiet --features antimony --example antimony > /dev/null
 
       - name: Clippy with the antimony feature
         run: cargo clippy --all-targets --features antimony -- -D warnings

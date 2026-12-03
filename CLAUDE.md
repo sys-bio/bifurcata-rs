@@ -126,6 +126,17 @@ sync never breaks its implementation.
   websim's Bifurcation view both apply it.
 - `src/antimony.rs` (feature `antimony`) — `AntimonyProblem` over websim's
   model crate (git dependency): reduced state, conserved totals as `_CSUM0…`.
+- `examples/` — one runnable program per part of the library, each
+  printing what it finds beside the known value: `equilibria`,
+  `branch_switching`, `two_parameter_curves`, `periodic_orbits`,
+  `cycle_curves`, `diagram`, all on hand-coded models, and `antimony`
+  (`required-features`). CI runs them all, not only builds them.
+- `models/` — the Antimony models the README's command lines use (pp2,
+  selkov, lorenz84, rossler, edelstein), copied from the Delphi project's
+  `GUIApp\Win64\Debug\models` (LF, ASCII; comments that described the
+  Delphi project updated). The baseline tests still read the Delphi copies.
+- `README.md` — its one Rust code block is a doctest (`ReadmeDoctests` in
+  `lib.rs`, `cfg(doctest)` only); command blocks are fenced `text`.
 - `tests/` — one file per ported Delphi suite (`stage0`, `newton`,
   `continuation`, `bialternate`, `scale`, `serialise`, `derivatives`,
   `normal_forms`, `branch_switch`, `codim2`, `collocation`, `cycle_codim2`,
@@ -144,7 +155,8 @@ sync never breaks its implementation.
   `std::time::Instant`. faer is used with `default-features = false` (its
   `rayon` feature does not compile for wasm), and
   `faer::set_global_parallelism(Par::Seq)` is set before faer routines. CI
-  checks the wasm build.
+  checks the wasm build, runs the doctests (`--all-targets` leaves them
+  out) and runs every example.
 - **faer is pre-1.0**: only `matrix.rs` and `linalg.rs` touch it.
 - **Eigen conventions match LAPACK's `dgeev`**, so nothing downstream depends
   on the library: conjugate pairs adjacent, +Im first, the second member's
@@ -821,3 +833,13 @@ only, the depth limit reported only for new branch points, and a curve
 reached from two different branch points traced once. Each step's record
 is in `docs/m8-briefing.md`, "Progress".
 **The plan's milestones are complete.**
+
+**Examples and models** (December 2026, after M8 and its two follow-ups):
+`examples/` with seven runnable programs covering the feature set (each
+checked against the value known for it: the Brusselator's Hopf point and
+l1 exactly, PP2's closed forms, MatCont's catalytic oscillator and fast
+Morris-Lecar to their printed digits, the PP2 diagram's tree), `models/`
+with the five Antimony models the README uses (every README command line
+run against them), the README's Rust snippets (fragments nothing
+compiled) replaced by a table of the examples plus one complete program
+compiled as a doctest, and CI running the doctests and the examples.

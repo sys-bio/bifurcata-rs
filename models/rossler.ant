@@ -1,0 +1,42 @@
+// Rossler, the standard autonomous period-doubling cascade.
+//
+//     x' = -y - z
+//     y' = x + a y
+//     z' = b + z (x - c)
+//
+// With a = b = 0.2 the period-1 cycle loses stability through a PERIOD
+// DOUBLING near c = 2.8324, and the cascade to chaos follows. It is here
+// because none of the other models in this directory has a bifurcation OF
+// CYCLES at all - they were chosen for their equilibrium behaviour - so
+// without it the cycle detection of stage 4 and the codimension-2 curves of
+// stage 5 have nothing to be exercised against outside the test suite.
+//
+// A PURE ODE MODEL, written with the one-source-reaction-per-state idiom:
+// the rate law is arbitrary and the states may go negative, which they do -
+// x and y are signed here. There is no stoichiometry to find moieties in, so
+// the full Jacobian is the right one and FindHiddenConservation has nothing
+// to complain about.
+//
+// Suggested runs. Both need --seed trajectory: there is no Hopf point on the
+// equilibrium branch over c in [0.5, 6], so the default route to a cycle has
+// nothing to start from, and the stable cycle at c = 2.5 is easy to
+// integrate onto instead.
+//     bifurcata cycles rossler.ant --param c --range 2:4 --seed trajectory
+//         the period-1 branch, with a PD at c = 2.8324454
+//     bifurcata curve rossler.ant --param c --param2 a --type pd --range 2:4
+//                     --seed trajectory
+//         that period doubling followed in both parameters
+
+model rossler
+    -> x;  -y - z;
+    -> y;  x + a*y;
+    -> z;  b + z*(x - c);
+
+    a = 0.2;
+    b = 0.2;
+    c = 2.5;
+
+    x = 1;
+    y = 1;
+    z = 1;
+end
