@@ -1,0 +1,171 @@
+# M8 briefing - automatic bifurcation diagrams (Stage 6). Start here.
+
+Written in December 2026, after M7. Read this, then `CLAUDE.md`
+("Direction", "Numerical facts"), then the plan's section 8
+(`D:\Documents\rust\GUITest\docs\bifurcation-rust-plan.md`). The crate is a
+reusable library for desktop and web front ends (a separate project wraps it
+in a C API; `libroadrunner_nitro` vendors it): results as owned plain data,
+no threads, wasm must build, every new trait method defaulted. websim was a
+prototype; nothing here is for it.
+
+## Goal
+
+**M8: an automatic bifurcation diagram.** Specification section 8 (lines
+~1257-1276), Delphi `Bifurcata.Diagram`: continue a branch; at every simple
+branch point on it, switch and continue the emanating branch both ways;
+repeat to a bounded depth. Optionally grow the branch of periodic orbits
+from every Hopf point found (a leaf: nothing is switched at on it). The
+result is a TREE of branches (each child with its parent and the
+bifurcation it came from), and the four requirements of section 8 are real
+constraints:
+
+1. **Depth and budget limits**, enforced, with the reason a run stopped
+   reported (closed, depth reached, branch budget, point budget, time).
+2. **Duplicate detection**: a branch point found walking curve A is found
+   again walking curve B, because they cross there. Without it PP2 grows 14
+   branches and 1702 points and never closes; with it, 6 branches, 306
+   points, closed (Delphi, measured).
+3. **The tree preserved**: `Branch` already carries `parent_id` and
+   `origin_bifurcation_id`, and `bifurcata/1` already writes them; bifurcation
+   ids must be unique across the whole diagram for the links to mean
+   anything.
+4. **Interruptible**: an explicit queue, not the call stack; `step()`
+   advances ONE continuation step, so a front end can draw the diagram as it
+   grows and stop it at any time.
+
+Plus the harness `diagram` command and a library entry point.
+
+Our starting point: M3's `EquilibriumRun::run_switching` is the one-level
+version (switch at every branch point of the root branches, no recursion,
+no duplicate detection); `branch_switch::BranchSwitcher` does the switch;
+M6's `start_cycle_branch_at_hopf` and the engine's `initialise_with_tangent`
+grow a cycle branch from a Hopf point.
+
+## Read first (all read-only)
+
+Delphi project: `D:\Documents\Embarcadero\Studio\Projects\Bifurcation_Delphi`
+
+| What | Where |
+|---|---|
+| Spec | `BifurcationSpec.md` section 8 (lines ~1257-1276) |
+| The diagram | `src\Bifurcata.Diagram.pas` (928 lines; the header, lines 1-80, is the design: budgets, duplicates, breadth first, cycles as leaves) |
+| Tests | `tests\Bifurcata.Tests.Diagram.pas` (423 lines, 7 suites) |
+| Lessons | Delphi `CLAUDE.md`, "The automatic diagram" (lines ~325-400): duplicate detection measured, breadth first, `Step` and `CurrentBranch` for drawing while it grows |
+| Harness | `harness\bifurcata.dpr`, `diagram` usage (~349-376): `--depth`, `--max-branches`, `--max-total-points`, `--max-seconds`, `--cycles`, `--dup-tol` |
+| Baseline recipes | `baselines\regen.bat`, `:diagram` and `:diagramc` (~176-220) |
+
+## Tests to port (7 suites)
+
+1. the transcritical, whose whole tree is known (u = 0 and u = lambda: four
+   branches, two roots and two children of the branch point, closed; a
+   duplicate is skipped);
+2. duplicate detection is load-bearing (asserted by BREAKING it: tolerance 0
+   gives more branches);
+3. the pitchfork (c11 = c22 = 0 at its branch point);
+4. the budgets are enforced (branches; depth);
+5. the cycle branch a Hopf point spawns (its period 2 pi at the start, its
+   parent and origin set);
+6. cycles asked for but not supplied (reported, not silently dropped; may
+   not apply if the Rust API makes it impossible by construction);
+7. cycles are budgeted apart from equilibria (a zero cycle budget grows no
+   cycle branch and leaves the equilibria alone).
+
+## Baselines for M8
+
+| File | Recipe (regen.bat) | Content |
+|---|---|---|
+| `diag_pp2` | `diagram pp2 --param p1 --range 0:1 --start 0,0 --depth 3` | 6 branches (2 roots on the trivial branch, 2 children at BP 0.6, 2 at BP 0.8219), 306 points, closed; 11 bifurcations including the BP at 0.6 found three times (0.600000002, 0.6000001, 0.5999978), the fold at 0.8329293 and the Hopf at 0.6715938 |
+| `diagc_pp2` | the same with `--cycles` | the same 6 plus one cycle branch from the Hopf point, 200 points (the cycle point cap), p1 0.6716 -> 0.6896 |
+
+Bifurcations sit in a top-level `bifurcations` list with `branchId`. The
+equilibrium branches should match point for point (M3's PP2 switching
+did); the cycle branch starts differently (ours AT the Hopf point, AUTO's
+way, since M6), so compare it as a curve, as the M6 cycle baselines are.
+
+## Decisions to make at the start
+
+All eight accepted by the user in December 2026 as recommended (decision 2
+after discussion: count budgets in the library, time left to the caller,
+who steps the diagram; the harness keeps `--max-seconds` with its own
+clock).
+
+1. **Scope.** Delphi's: recursion over equilibria at simple branch points;
+   cycle branches from Hopf points as leaves, opt-in and separately
+   budgeted. Not: switching at branch points of cycles or period doublings
+   (nothing in the library does that yet), nor launching codim-2 curves
+   from the diagram's folds and Hopf points (a natural later extension).
+   Recommend Delphi's scope.
+2. **The time budget.** `std::time::Instant` panics in wasm, and the crate
+   avoids it. Recommend count budgets (branches, points, cycle branches,
+   cycle points, depth) in the library, time left to the caller, who steps
+   the diagram and can stop between any two steps; the harness implements
+   `--max-seconds` with its own clock (native). Alternative: an injected
+   clock callback.
+3. **API and ownership.** A `Diagram` that holds an engine across calls
+   must own the systems it traces (an equilibrium curve per root, a
+   `PeriodicOrbitCurve` per cycle task). `ContinuationEngine<S>` already
+   takes its system by value; recommend boxed systems
+   (`impl DefiningSystem for Box<dyn DefiningSystem>`, as `&T` has), the
+   problem held as `&dyn BifurcationProblem`. `step() -> DiagramStatus`,
+   `run()`, `branches()` (owned), `current_branch()` (for drawing as it
+   grows), counters; plus a `DiagramRun` in `run.rs` returning a `RunResult`
+   like the other runs, for the harness and the C API.
+4. **Order.** Breadth first (a queue), as Delphi: with budgets that can
+   stop the run at any moment, it spends them evenly instead of pouring
+   everything down one arm.
+5. **Duplicate detection.** Delphi's: a branch point is not switched at if
+   it is within a relative componentwise tolerance (default 1e-4) of one
+   already switched at; a linear scan (diagrams are small). Recommend as
+   Delphi, tested by breaking it.
+6. **Ids.** Branch ids and bifurcation ids unique across the diagram
+   (renumbered as branches are added), so `parent_id` and
+   `origin_bifurcation_id` resolve.
+7. **Cycles from a Hopf point.** M6's start (AT the Hopf point, one
+   branch, no direction probe), not Delphi's probe; the cycle branch's own
+   point cap, step and mesh options as Delphi's (`CycleMaxPointsPerBranch`
+   200, `CycleMaxStep`, intervals, collocation points).
+8. **`run_switching`.** Keep it (one level, its own tests and baseline), or
+   re-express it as a diagram of depth 1 without duplicate detection.
+   Recommend keeping it, unless the diagram makes it redundant at no cost to
+   its baseline.
+
+## Suggested order
+
+1. Owned systems for the engine (decision 3); the diagram's queue, tasks,
+   ids and the equilibrium recursion with duplicate detection; suites 1-3
+   (transcritical, duplicates by breaking, pitchfork).
+2. Budgets and status (decision 2), `step()`/`current_branch()`
+   interruptibility; suite 4; a test that stepping and running give the
+   same tree.
+3. Cycle leaves at Hopf points, separately budgeted; suites 5-7.
+4. `DiagramRun`, the harness `diagram` command (`--depth`,
+   `--max-branches`, `--max-total-points`, `--max-seconds`, `--cycles`,
+   `--dup-tol`, `--intervals`, `--coll-points`); the two baselines.
+5. Independent checks beyond Delphi's: PP2's closed forms (every branch of
+   the diagram on its known curve; the branch points, fold and Hopf at their
+   closed-form values), and a model with a richer tree.
+6. README, the plan's table, CLAUDE.md.
+
+## Risks and pitfalls already known
+
+1. **Duplicate tolerance.** PP2's BP at 0.6 is located 5e-6 apart from three
+   directions; distinct bifurcations are orders of magnitude further apart.
+   Too tight re-explores (and never closes), too loose merges genuinely
+   different points. Keep Delphi's 1e-4 and test both failure modes.
+2. **Switching quality on children.** The M3/M4 lesson: PP2's child branch
+   once stayed on its curve by luck, and the engine's branch-point tangent
+   rule (opt-in, equilibria only) exists because of it. A diagram switches at
+   many more points than one run does: watch for a child jumping branches,
+   and check every branch against a closed form where one exists.
+3. **Ids.** The engine numbers bifurcations per engine; repeated ids make the
+   parent links ambiguous (Delphi made its engine's next id settable).
+4. **Interruptibility must not change results**: stepping by hand and
+   running to completion must give the same tree.
+5. **Budgets reported, not inferred**: which limit stopped a run is part of
+   the result (exit 1 in the harness, as a bound, not an error).
+6. **Cycle branches are expensive**: hundreds of times an equilibrium
+   branch; they get their own budgets so one cannot fill the diagram.
+7. **Borrowing**: an interruptible struct that holds engines over systems it
+   also owns is self-referential if done with references; owned (boxed)
+   systems avoid it (decision 3).
+8. **wasm**: no `Instant` in the library (decision 2).

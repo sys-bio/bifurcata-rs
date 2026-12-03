@@ -520,9 +520,12 @@ sync never breaks its implementation.
 
 **M8: automatic bifurcation diagrams** (Stage 6; Delphi
 `Bifurcata.Diagram`, `Tests.Diagram`, the `diag_pp2` and `diagc_pp2`
-baselines, the harness's `diagram [--cycles]`). No briefing yet: writing
-one, as for M4, M6 and M7, is the first step. websim (M5) was a prototype:
-the focus is the library.
+baselines, the harness's `diagram [--cycles]`). **Start with
+`docs/m8-briefing.md`**: scope, what to read in Delphi, the 7 test suites,
+the 2 `diag*` baselines, eight decisions to settle first (the time budget
+without `Instant`, owned systems for an interruptible diagram among them),
+and an order of work. websim (M5) was a prototype: the focus is the
+library.
 
 Small M7 follow-ups, to fit in where convenient:
 
