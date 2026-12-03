@@ -10,7 +10,9 @@ points in two parameters**, finding the codimension-2 points where they
 meet or degenerate, and follows **branches of periodic orbits** (limit
 cycles) from a Hopf point or a simulated trajectory, with their Floquet
 multipliers and the bifurcations of cycles on them, which it in turn follows
-in two parameters. It reads biochemical models written
+in two parameters. It also draws a whole **bifurcation diagram
+automatically**: every branch through every branch point, to a chosen
+depth, with the periodic orbits from each Hopf point. It reads biochemical models written
 in Antimony, and because it is pure Rust it runs in the browser as well as on
 the desktop.
 
@@ -112,6 +114,22 @@ browser.
   The Jacobians go through the model's own Jacobian (two optional trait
   methods supply its derivatives, by default as differences of it), so a
   model with an exact Jacobian gets accurate second derivatives for free.
+- **Automatic bifurcation diagrams**: continue a branch, switch at every
+  branch point on it and continue the other branch both ways, and repeat to
+  a chosen depth; optionally grow the branch of periodic orbits from every
+  Hopf point found. The result is a tree (each branch records its parent and
+  the bifurcation it came from).
+  - **Duplicates are recognised** two ways: a branch point already switched
+    at (found again from the other curve through it), and a curve already
+    traced that is reached again from a different branch point (which the
+    Delphi version traced twice).
+  - **Budgets**: depth, branches, points, and separately cycle branches and
+    orbits; which one stopped a run is reported. The library reads no
+    clock: a caller steps the diagram (`step()`, one continuation step at a
+    time, so it can be drawn as it grows) and stops it when it likes,
+    keeping the branch it was tracing.
+  - `diagram` on the command line, `diagram::Diagram` and `DiagramRun`
+    from Rust.
 - **Antimony models** (feature `antimony`), through websim's model layer:
   conservation laws are found automatically and the analysis runs on the
   reduced system, and conserved totals can themselves be varied (as
@@ -125,7 +143,7 @@ browser.
 - **Output** in the `bifurcata/1` JSON schema shared with the Delphi version
   (an exact round trip), CSV, and a comparator for regression testing.
 - **A console program**, `bifurcata`, with `run`, `curve`, `cycles`,
-  `compare` and `models`. It
+  `diagram`, `compare` and `models`. It
   also warns when a model's equations conserve something its stoichiometry
   does not show, which would make every point singular.
 
@@ -142,7 +160,15 @@ browser.
 - **Switching at a period doubling** onto the doubled branch, and at a
   branch point of cycles.
 - **Starting curves from a BT or ZH point onto the homoclinic or
-  Neimark-Sacker curves**, and **automatic bifurcation diagrams** (M8).
+  Neimark-Sacker curves**.
+- **The automatic diagram's reach**: it switches at branch points of
+  equilibria and grows cycles from Hopf points; it does not yet launch
+  two-parameter curves from the folds and Hopf points it finds, nor switch
+  on cycle branches.
+- **Branches crossing at a shallow angle** (below the step acceptance
+  angle, 30 degrees by default) cannot be told apart by the continuation,
+  which may step from one onto the other; lower `maxTangentAngleDeg` for
+  such a model.
 
 ## How well it agrees
 
@@ -213,9 +239,20 @@ browser.
   and Lorenz-84's Hopf curve, with and without switching, agree point for
   point (to 1e-6) and in every codimension-2 point; `bistable`'s cusp also
   matches its closed form (3√3/4, 1/8) to 1e-10.
+- **Automatic diagrams**: PP2's against the Delphi version's two stored
+  diagrams: the same tree (six branches, each with the same parent and
+  origin), four branches point for point, the cycle branch from its Hopf
+  point as a curve to 1.3e-6. The fourth branch differs on purpose: the
+  Delphi version's stepped onto the trivial branch where the two cross,
+  ours stays on its curve. And PP2's whole diagram against its closed
+  forms: every branch on one of its three known curves to 1e-8, every
+  bifurcation at its closed-form place to 5e-8, the cycle branch's first
+  period 2 pi / omega; trees three levels deep with curves reached from
+  several branch points, each traced once.
 - The Delphi test suites for Newton, continuation, the bialternate product,
   scaling, serialisation, directional derivatives, normal forms, branch
-  switching, codimension 2, collocation and cycle codimension 2 are ported, and each test has been checked by breaking the code
+  switching, codimension 2, collocation, cycle codimension 2 and the
+  automatic diagram are ported, and each test has been checked by breaking the code
   on purpose and watching it fail.
 
 ## Quick start
@@ -231,6 +268,7 @@ cargo run --features antimony --bin bifurcata -- curve lorenz84.ant --param F --
 cargo run --features antimony --bin bifurcata -- cycles selkov.ant --param v0 --range 0.02:1.2 --max-points 150
 cargo run --features antimony --bin bifurcata -- cycles rossler.ant --param c --range 2:4 --seed trajectory
 cargo run --features antimony --bin bifurcata -- curve rossler.ant --param c --param2 a --type pd --range 2:4 --seed trajectory
+cargo run --features antimony --bin bifurcata -- diagram pp2.ant --param p1 --range 0:1 --start 0,0 --depth 3 --cycles
 ```
 
 `run` starts from the model's steady state (or `--start v1,v2,...`) and
@@ -267,9 +305,21 @@ Neimark-Sacker on it is the start, and the curve is followed both ways in
 `--param` and `--param2` (a settings file or the model's block bounds the
 curve).
 
-Exit codes: 0 finished, 1 stopped at a parameter or state bound (normal),
-2 continuation failed, 3 no starting point, 4 model error, 5 `compare` found a
-mismatch.
+`diagram` draws the automatic bifurcation diagram from the starting point,
+both ways, with the run options (`--max-points` bounds each branch):
+`--depth n` [3] levels below the starting branch, `--max-branches n|none`
+[32], `--max-total-points n|none` [20000], `--max-seconds s` [120; 0 for
+none], `--dup-tol x` [1e-4] for recognising a branch point already
+explored, `--retrace` to trace a curve reached from two branch points
+twice (as the Delphi version did), and `--cycles` (with `--intervals` and
+`--coll-points`) to grow the periodic orbits from every Hopf point. The
+output is the same schema, with the tree in each branch's parent and
+origin; the message says what stopped it.
+
+Exit codes: 0 finished (a diagram closed, or reached the depth asked for),
+1 stopped at a parameter or state bound (normal) or by a diagram's budget
+(partial, not an error), 2 continuation failed, 3 no starting point, 4 model
+error, 5 `compare` found a mismatch.
 
 ### An Antimony model, from Rust
 
@@ -354,6 +404,36 @@ let cycles = CycleRun {
 `CycleCurveRun` does the same for a bifurcation of cycles: its `cycles`
 field is a `CycleRun`, and `kind` is `CycleCurveKind::FoldCycle`,
 `PeriodDoubling` or `NeimarkSacker`.
+
+An automatic diagram:
+
+```rust
+use bifurcata::diagram::DiagramOptions;
+use bifurcata::run::DiagramRun;
+
+let run = DiagramRun {
+    problem: &problem,
+    model_name: "pp2".into(),
+    model_source: "pp2.ant".into(),
+    lambda0,
+    active: problem.parameter_index("p1").unwrap(),
+    u0: vec![0.0, 0.0],
+    options: ContinuationOptions { parameter_min: 0.0, parameter_max: 1.0, ..Default::default() },
+    diagram: DiagramOptions { max_depth: 3, follow_cycles: true, ..Default::default() },
+};
+let result = run.run()?; // or run.run_until(|d| /* your clock */ false)
+// Each branch's `parent_id` and `origin_bifurcation_id` give the tree;
+// `result.meta.message` says what stopped it.
+
+// Or step it yourself, drawing it as it grows:
+let mut diagram = run.start()?;
+while diagram.step() == bifurcata::diagram::DiagramStatus::Running {
+    if let Some(branch) = diagram.current_branch() {
+        // draw branch.points.last()
+    }
+}
+let result = run.finish(diagram)?;
+```
 
 `CurveRun::find_seed` and `run_from` split the run in two, so a front end can
 start a curve from a point the user picked. The curve systems themselves

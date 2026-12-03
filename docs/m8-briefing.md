@@ -263,7 +263,7 @@ mutations, all caught. Open: step 5's independent checks (PP2's closed
 forms on every branch, which this step's baseline test already does for
 branches 3 and 5) and step 6's docs.
 
-**Step 5** (this commit). Independent checks, which found a gap Delphi
+**Step 5** (commit 4b7fc4d). Independent checks, which found a gap Delphi
 has. (1) PP2's whole diagram, hand-coded (no Antimony), on its closed
 forms derived in the test: each branch on one of the three curves to
 1e-8, each curve traced both ways once, every bifurcation at its
@@ -289,3 +289,16 @@ coarse-location test was added; the sibling exclusion, the kind filter
 and the cycle filter are guards no model reaches, and a looser match
 radius is not pinned (recorded in CLAUDE.md). PP2's baselines unchanged.
 Open: step 6 (README, the plan's table, CLAUDE.md).
+
+**Step 6** (this commit). README: the automatic diagram among what the
+library does (duplicates both ways, the budgets, stepping), the `diagram`
+command and its options, exit code 1 for a budget, a Rust example
+(`DiagramRun`, and stepping a `Diagram` yourself), the agreement with
+Delphi's two diagrams and PP2's closed forms; under "Not yet", the
+diagram's reach (no curves launched from it, no switching on cycle
+branches) and branch-jumping at shallow crossings. The plan (websim
+`docs/bifurcation-rust-plan.md`): the module table (`cycle_codim2`,
+`diagram`, the harness's `diagram`), `Tests.Diagram` in the test table,
+the `diag*` baselines, and the M8 row marked done. CLAUDE.md: M8 done,
+the plan's milestones complete, the next work left to the user with the
+follow-ups listed. M8 is complete.

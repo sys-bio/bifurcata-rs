@@ -128,7 +128,8 @@ sync never breaks its implementation.
   model crate (git dependency): reduced state, conserved totals as `_CSUM0…`.
 - `tests/` — one file per ported Delphi suite (`stage0`, `newton`,
   `continuation`, `bialternate`, `scale`, `serialise`, `derivatives`,
-  `normal_forms`, `branch_switch`, `codim2`, `collocation`), `test_problems`,
+  `normal_forms`, `branch_switch`, `codim2`, `collocation`, `cycle_codim2`,
+  `diagram`), `test_problems`,
   `baselines` (Delphi baselines, read in place; skip if absent), the
   closed-form `pp2` and `lab2` (feature `antimony`), and `matcont`: the
   MatCont manual's catalytic oscillator (August 2019 manual, sections 8.1.5
@@ -639,14 +640,15 @@ sync never breaks its implementation.
 
 ## Next session
 
-**M8: automatic bifurcation diagrams** (Stage 6; Delphi
-`Bifurcata.Diagram`, `Tests.Diagram`, the `diag_pp2` and `diagc_pp2`
-baselines, the harness's `diagram [--cycles]`). **Start with
-`docs/m8-briefing.md`**: scope, what to read in Delphi, the 7 test suites,
-the 2 `diag*` baselines, eight decisions to settle first (the time budget
-without `Instant`, owned systems for an interruptible diagram among them),
-and an order of work. websim (M5) was a prototype: the focus is the
-library.
+**M8 is done, and with it the plan's milestones** (stages 0-6 of the
+specification). No milestone is planned beyond it: the next work is the
+user's choice, among the follow-ups below (the engine's two M8 findings
+first: `initialise` not checking its correction, and branch-jumping at
+shallow crossings), the specification's later items (curves launched from
+the diagram's folds and Hopf points; switching on cycle branches, at a
+period doubling or a branch point of cycles; homoclinic and
+Neimark-Sacker curves from BT and ZH points), or the C API project's needs.
+websim (M5) was a prototype: the focus is the library.
 
 Small M8 follow-ups, to fit in where convenient:
 
@@ -691,9 +693,9 @@ Small M4 follow-ups, to fit in where convenient:
   plan's M4 row records why it was left out); the GH second Lyapunov
   coefficient l2 has one (MatCont's catalytic oscillator prints it).
 
-`docs/m4-briefing.md`, `docs/m6-briefing.md` and `docs/m7-briefing.md`
-are now history (the M7 one keeps a per-step Progress record); the plan's
-§8 and this file are the record.
+`docs/m4-briefing.md`, `docs/m6-briefing.md`, `docs/m7-briefing.md` and
+`docs/m8-briefing.md` are now history (the M7 and M8 ones keep a per-step
+Progress record); the plan's §8 and this file are the record.
 
 ## Progress
 
@@ -758,4 +760,20 @@ examples to their printed digits, except its PD and NS coefficients
 left null vectors by bordered LU (18x faster than the SVD), column slices
 in the dense passes, and wasm timed (about native speed). Each step's
 record is in `docs/m7-briefing.md`, "Progress".
-**Next: M8.**
+
+**M8 done** (December 2026): automatic bifurcation diagrams. `Diagram`
+(breadth first over an explicit queue, `step()` one continuation step at
+a time, `current_branch()` for drawing it as it grows, `interrupt()`),
+the tree in each branch's parent and origin with ids unique across it,
+exact count budgets with the reason reported (the library reads no
+clock), cycle branches from Hopf points as separately budgeted leaves,
+`DiagramRun` and the harness's `diagram`. All 7 Delphi `Tests.Diagram`
+suites ported, every step mutation-tested; both `diag*` baselines (the
+same tree, four branches point for point, the cycle branch as a curve;
+the fourth branch deliberately different, Delphi's having jumped); PP2's
+whole diagram on its closed forms. Deviations from Delphi, each found by
+a test: exact point budgets, equilibrium budgets counting equilibria
+only, the depth limit reported only for new branch points, and a curve
+reached from two different branch points traced once. Each step's record
+is in `docs/m8-briefing.md`, "Progress".
+**The plan's milestones are complete.**
