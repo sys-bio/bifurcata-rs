@@ -518,16 +518,25 @@ sync never breaks its implementation.
 
 ## Next session
 
-**M7: bifurcations of cycles in two parameters** (Stage 5: LPC, PD and NS
-curves, Delphi `Bifurcata.CycleCodim2.pas`, `Tests.CycleCodim2`, the
-`ccyc_*` baselines), with the LPC and PD normal-form coefficients, which
-Delphi computes there; MatCont's printed values are their independent
-references (see "Against MatCont's printed cycle examples"). Then M8
-(automatic diagrams). **Start with `docs/m7-briefing.md`**: scope, what to
-read in Delphi, the 7 test suites, the 2 `ccyc_*` baselines, new MatCont
-reference values (including the electronic circuit `torBPC`, which has a
-Neimark-Sacker), eight decisions to settle first, and an order of work.
-websim (M5) was a prototype: the focus is the library.
+**M8: automatic bifurcation diagrams** (Stage 6; Delphi
+`Bifurcata.Diagram`, `Tests.Diagram`, the `diag_pp2` and `diagc_pp2`
+baselines, the harness's `diagram [--cycles]`). No briefing yet: writing
+one, as for M4, M6 and M7, is the first step. websim (M5) was a prototype:
+the focus is the library.
+
+Small M7 follow-ups, to fit in where convenient:
+
+- the **1:2 resonance's normal form (a, b)** on a period-doubling curve
+  (located, not computed; MatCont prints both of `adaptx`'s);
+- **MatCont's printed PD and NS coefficients** disagree with ours by no
+  single factor (see "Normal-form coefficients of cycle bifurcations" and
+  the Neimark-Sacker entry): worth one more look if MatCont's source turns
+  up; ours are independently verified;
+- **reusing the corrector's factorisation** for the tangent (one
+  factorisation a step; would move every branch's points slightly, so the
+  baselines would need re-checking);
+- the Newton **row-scaling and matrix copies** are now cheap; the condensed
+  factorisation dominates wide systems (21 unknowns per node).
 
 Small M6 follow-ups, to fit in where convenient:
 
@@ -547,8 +556,9 @@ Small M4 follow-ups, to fit in where convenient:
   plan's M4 row records why it was left out); the GH second Lyapunov
   coefficient l2 has one (MatCont's catalytic oscillator prints it).
 
-`docs/m4-briefing.md` and `docs/m6-briefing.md` are now history; the
-plan's §8 and this file are the record.
+`docs/m4-briefing.md`, `docs/m6-briefing.md` and `docs/m7-briefing.md`
+are now history (the M7 one keeps a per-step Progress record); the plan's
+§8 and this file are the record.
 
 ## Progress
 
@@ -595,5 +605,22 @@ baselines agree (bifurcations by location, branches as curves to 1e-5);
 MatCont's adaptive control and fast Morris-Lecar examples to the printed
 digits. Fixed on the way: a slow LU (now column-major, bit-identical),
 Levenberg-Marquardt through Cholesky, and the branch-point tangent rule
-(now opt-in). Not done: wasm timing.
-**Next: M7.**
+(now opt-in). Not done: wasm timing (done in M7).
+
+**M7 done** (December 2026): bifurcations of cycles in two parameters.
+Fold-of-cycles, period-doubling and Neimark-Sacker curves as extended
+systems (the null vector carried, interleaved per node so condensation
+applies; the Jacobian through the model's own, with two defaulted trait
+methods for libroadrunner_nitro's exact Jacobian); LPPD, LPNS, PDNS, NSNS,
+R1-R4 (and R2 on a PD curve), CPC, GPD and the new CH on them; the LPC,
+PD and NS coefficients in Kuznetsov's conventions, on curves and on
+cycle-branch points; `CycleCurveRun` and `curve --type lpc|pd|ns`. All 7
+Delphi `Tests.CycleCodim2` suites ported, plus positive cases it lacked,
+every step mutation-tested; both `ccyc_*` baselines agree as curves;
+MatCont's adaptive control, fast Morris-Lecar and electronic circuit
+examples to their printed digits, except its PD and NS coefficients
+(ours verified against the doubled orbit and closed forms instead). Also:
+left null vectors by bordered LU (18x faster than the SVD), column slices
+in the dense passes, and wasm timed (about native speed). Each step's
+record is in `docs/m7-briefing.md`, "Progress".
+**Next: M8.**

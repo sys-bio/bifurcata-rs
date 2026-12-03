@@ -9,7 +9,8 @@ onto the other branch at a branch point. It then follows **folds and Hopf
 points in two parameters**, finding the codimension-2 points where they
 meet or degenerate, and follows **branches of periodic orbits** (limit
 cycles) from a Hopf point or a simulated trajectory, with their Floquet
-multipliers and the bifurcations of cycles on them. It reads biochemical models written
+multipliers and the bifurcations of cycles on them, which it in turn follows
+in two parameters. It reads biochemical models written
 in Antimony, and because it is pure Rust it runs in the browser as well as on
 the desktop.
 
@@ -87,11 +88,30 @@ browser.
     saddles of cycles) and **branch points of cycles** (BPC). The Hopf point
     the branch starts from, and an orbit shrinking back onto an equilibrium,
     are not reported as any of these;
+  - the **normal-form coefficients** of a fold of cycles (b), a period
+    doubling (c) and a Neimark-Sacker (d), in Kuznetsov's conventions, with
+    the classification (super- or subcritical);
   - the **mesh adapts** to the orbit as it changes shape (a relaxation
     oscillator's fast jumps get the intervals), and the linear algebra uses
     **condensation of parameters**, so a branch of a few hundred orbits takes
     seconds;
   - `cycles` on the command line, `CycleRun` from Rust.
+- **Bifurcations of cycles in two parameters**: a fold of cycles, a period
+  doubling or a Neimark-Sacker found on a cycle branch is followed as a
+  second parameter varies, by extended defining systems that carry the null
+  vector (complex for a Neimark-Sacker, with its rotation angle as an
+  unknown), condensed like the cycle branches. Along them:
+  - **multiplier collisions** (LPPD, LPNS, PDNS, NSNS) and the **strong
+    resonances** R1-R4, including the 1:2 resonance on a period-doubling
+    curve;
+  - the **coefficient zeros**: the cusp of cycles (CPC), the generalised
+    period doubling (GPD) and the **Chenciner point** (CH), with a guard
+    against a coefficient changing sign through a pole rather than a zero;
+  - `curve --type lpc|pd|ns` on the command line, `CycleCurveRun` from Rust.
+
+  The Jacobians go through the model's own Jacobian (two optional trait
+  methods supply its derivatives, by default as differences of it), so a
+  model with an exact Jacobian gets accurate second derivatives for free.
 - **Antimony models** (feature `antimony`), through websim's model layer:
   conservation laws are found automatically and the analysis runs on the
   reduced system, and conserved totals can themselves be varied (as
@@ -117,9 +137,8 @@ browser.
   Lyapunov coefficient.
 - **A range for a curve's second parameter**: only the first is bounded, so a
   curve that runs off in the second ends at the point limit.
-- **Bifurcations of cycles in two parameters** (fold-of-cycles, period-
-  doubling and Neimark-Sacker curves) and the **normal-form coefficients**
-  of a fold of cycles and a period doubling: the next milestone (M7).
+- **The 1:2 resonance's normal form** (a, b) on a period-doubling curve: the
+  point is located, its coefficients are not computed.
 - **Switching at a period doubling** onto the doubled branch, and at a
   branch point of cycles.
 - **Starting curves from a BT or ZH point onto the homoclinic or
@@ -166,13 +185,37 @@ browser.
   Floquet multipliers, the Bautin normal form's fold of cycles at
   m1 = -m2^2/4, the collocation's convergence order, and Van der Pol's
   relaxation oscillations as the mesh adapts.
+- **Bifurcations of cycles in two parameters**:
+  - against MatCont's printed examples: the adaptive control system's
+    period-doubling curve is a closed loop through its two 1:2 resonances,
+    at beta = 1.6987107 and 0.67827831 with periods 4.8418351 and 9.0583182
+    (MatCont 1.698711, 0.6782783, 4.841835, 9.058318); the electronic
+    circuit's Neimark-Sacker curve reaches MatCont's point E0 at
+    nu = -0.5916123, period 8.7935725, cos theta = 0.8224046 (MatCont
+    -0.591612, 8.793572, 0.822406); the fold-of-cycles coefficient b to all
+    of MatCont's digits on two models (-0.2334578 and 0.1788080);
+  - against the Delphi version's two stored curves (Morris-Lecar's fold of
+    cycles, Rossler's period doubling), to 4.7e-5 and 2e-10, and against an
+    ordinary cycle branch with the second parameter pinned, to 1e-7;
+  - closed forms: the Bautin fold-of-cycles curve, with and without a
+    period that changes along the family; a Neimark-Sacker curve with its
+    angle and resonances exactly known; a cusp of cycles; collisions built
+    at exact places; and a Neimark-Sacker coefficient built to exercise
+    every term of the formula, matched to 1e-8;
+  - the period-doubling coefficient against the period-doubled orbit it
+    predicts, computed directly (to O(eps^2)).
+
+  MatCont's printed period-doubling and Neimark-Sacker coefficients
+  disagree with ours by factors no single convention explains (7.2 and
+  1342 for the period doublings, 83 for the Neimark-Sacker, the signs
+  agreeing); ours are the ones checked independently, as above.
 - **Two-parameter curves against the Delphi version**: `bistable`'s fold curve
   and Lorenz-84's Hopf curve, with and without switching, agree point for
   point (to 1e-6) and in every codimension-2 point; `bistable`'s cusp also
   matches its closed form (3√3/4, 1/8) to 1e-10.
 - The Delphi test suites for Newton, continuation, the bialternate product,
   scaling, serialisation, directional derivatives, normal forms, branch
-  switching, codimension 2 and collocation are ported, and each test has been checked by breaking the code
+  switching, codimension 2, collocation and cycle codimension 2 are ported, and each test has been checked by breaking the code
   on purpose and watching it fail.
 
 ## Quick start
@@ -187,6 +230,7 @@ cargo run --bin bifurcata -- compare out.json baseline.json
 cargo run --features antimony --bin bifurcata -- curve lorenz84.ant --param F --param2 G --type hopf --range 1:2.2 --switch
 cargo run --features antimony --bin bifurcata -- cycles selkov.ant --param v0 --range 0.02:1.2 --max-points 150
 cargo run --features antimony --bin bifurcata -- cycles rossler.ant --param c --range 2:4 --seed trajectory
+cargo run --features antimony --bin bifurcata -- curve rossler.ant --param c --param2 a --type pd --range 2:4 --seed trajectory
 ```
 
 `run` starts from the model's steady state (or `--start v1,v2,...`) and
@@ -214,6 +258,14 @@ parameter value or `--seed-at v`, and continues that orbit both ways
 the mesh; `--seed-settle`, `--seed-search` and `--seed-step` the
 integration. `--max-points` bounds the cycle branch only. Each orbit is
 written with its period and the range of each state over the cycle.
+
+`curve --type lpc|pd|ns` follows a bifurcation of cycles in two
+parameters: the cycle branch is grown as `cycles` grows it (with its
+`--seed`, `--intervals` and `--coll-points` options, and `--max-points`
+bounding that branch), the first fold of cycles, period doubling or
+Neimark-Sacker on it is the start, and the curve is followed both ways in
+`--param` and `--param2` (a settings file or the model's block bounds the
+curve).
 
 Exit codes: 0 finished, 1 stopped at a parameter or state bound (normal),
 2 continuation failed, 3 no starting point, 4 model error, 5 `compare` found a
@@ -299,6 +351,10 @@ let cycles = CycleRun {
 // folds, period doublings and Neimark-Sacker points are in `bifurcations`.
 ```
 
+`CycleCurveRun` does the same for a bifurcation of cycles: its `cycles`
+field is a `CycleRun`, and `kind` is `CycleCurveKind::FoldCycle`,
+`PeriodDoubling` or `NeimarkSacker`.
+
 `CurveRun::find_seed` and `run_from` split the run in two, so a front end can
 start a curve from a point the user picked. The curve systems themselves
 (`codim2::FoldCurveSystem`, `codim2::HopfCurveSystem`) are `DefiningSystem`s
@@ -381,6 +437,7 @@ as on CI; the closed-form tests always run.
 | `codim2` | Fold and Hopf curves in two parameters, and the codimension-2 points on them |
 | `collocation` | Periodic orbits: the collocation system, cycle branches, Floquet multipliers, mesh adaptation, trajectory seeding |
 | `condensation` | Condensation of parameters: the block-structured factorisation behind the cycle solves |
+| `cycle_codim2` | Bifurcations of cycles in two parameters, the codimension-2 points on them, and the cycles' normal-form coefficients |
 | `newton` | Damped Newton with line search and Levenberg–Marquardt fallback |
 | `bialternate` | The bialternate product behind the Hopf test function |
 | `linalg`, `matrix`, `bordered`, `complex` | Dense linear algebra over [faer](https://github.com/sarah-quinones/faer-rs) |
@@ -402,5 +459,5 @@ The plan and its milestone table are in websim's
 | M4 | Codimension-2 fold and Hopf curves | Done |
 | M5 | websim's Bifurcation view | Started; low priority |
 | M6 | Periodic orbits: collocation, cycle branches, Floquet multipliers, bifurcations of cycles | Done |
-| M7 | Bifurcations of cycles in two parameters | Next |
-| M8 | Automatic bifurcation diagrams | - |
+| M7 | Bifurcations of cycles in two parameters, their codimension-2 points, the cycles' normal-form coefficients | Done |
+| M8 | Automatic bifurcation diagrams | Next |

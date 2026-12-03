@@ -404,3 +404,9 @@ exact; not reported at a 1:2 resonance. NS points on a cycle branch record
 d and the classification. 12 mutations: 11 caught (a's own sign only by the
 circuit's regression value); the CH guard at strong resonances is
 unreached. Open: R2's normal form (a, b) on a PD curve, not computed.
+
+**Step 9** (this commit). M7 closed: the README (what it can do, how well it
+agrees, the command line, layout, status), the plan's milestone table in
+websim (M7 done, M8 next; `Tests.CycleCodim2` and the `ccyc_*` baselines in
+the validation tables), and CLAUDE.md (M7 done, the next session's M8, the
+M7 follow-ups). No code changed.
