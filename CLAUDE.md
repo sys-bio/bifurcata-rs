@@ -98,7 +98,9 @@ sync never breaks its implementation.
   budgets only: the library reads no clock), duplicate detection on the
   branch points switched at. Engines own their systems as
   `Rc<dyn DefiningSystem>`. `interrupt()` stops it keeping the branch
-  being traced (a time limit is the caller's).
+  being traced (a time limit is the caller's). With `follow_cycles`, the
+  cycle branch from every Hopf point, a leaf, on its own budgets
+  (`cycle_branch_ids()` says which branches are cycles).
 - `src/serialise.rs` — `bifurcata/1` JSON (write, load), settings files, CSV,
   the comparator.
 - `src/run.rs` — an equilibrium run as the harness does it (both directions,
@@ -545,6 +547,27 @@ sync never breaks its implementation.
   Failed). Time is not in the library: `interrupt()` files the branch being
   traced and reports `Interrupted` (wire "interrupted"; the harness will
   map its `--max-seconds` onto it in step 4).
+- **Cycles in the diagram** (M8 step 3). Started AT the Hopf point (M6's
+  start: one branch, no direction probe; Delphi probed six steps), so the
+  first orbit's period is 2 pi / omega to 1e-10 on the Brusselator (Delphi
+  checked 1e-3). Cycle branches are leaves, one level below the branch
+  carrying their Hopf point (so the depth limit applies, and a NEW Hopf
+  point at the limit counts as cut, as a branch point does). Their budgets
+  are their own, and the equilibrium budgets now count equilibria only (a
+  deviation: Delphi's point budget counted cycle points too). The cycle
+  branch budget is counted when QUEUED, so several Hopf points on one
+  branch cannot exceed it (Delphi counted started branches); the cycle
+  point budget is exact, as the equilibria's. An equilibrium budget leaves
+  queued cycle tasks to run. New status `CycleBudget` (partial) when only a
+  cycle budget left something out; the depth limit and the equilibrium
+  budgets outrank it. Checked independently of the collocation: each orbit
+  integrated by RK4 over its period closes to 1e-6 (a period 1e-4 off
+  fails). A richer tree for the purpose (`BrusselatorWithExchange` in
+  `tests/diagram.rs`: the Brusselator plus a decoupled transcritical in w)
+  gives a cycle branch off a CHILD, on which w = B - 2.5 exactly. Guards no
+  test reaches (mutation-tested): deduplicating Hopf points (as Delphi; no
+  model here finds one Hopf point twice) and not harvesting cycle branches
+  (they carry no branch-point or Hopf kinds).
 
 ## Next session
 

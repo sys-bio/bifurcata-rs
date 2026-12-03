@@ -192,7 +192,7 @@ from Delphi, found by the depth test: a branch point already explored at
 the depth limit no longer makes a closed diagram report "depth reached". 9
 mutations, all caught. Open: budgets (step 2), cycles (step 3).
 
-**Step 2** (this commit). Budgets and status. The branch budget exact (a
+**Step 2** (commit 34c036b). Budgets and status. The branch budget exact (a
 budget of 3 on the transcritical's tree of four: 3 branches, the fourth
 left queued, the third run to its own end; 4 fits and reports Complete;
 0 gives no branches and BranchBudget, not Failed). The point budget made
@@ -208,3 +208,29 @@ stops only at the depth limit. Tests (`tests/diagram.rs`, 4 new, 10 in
 all): Delphi's suite 4 (its depth half was already in step 1). 10
 mutations, all caught. Open: cycles (step 3); the harness's
 `--max-seconds` (step 4).
+
+**Step 3** (this commit). Cycle branches from Hopf points, opt-in
+(`follow_cycles`), as leaves on their own budgets: `max_cycle_branches`
+(counted when queued), `max_cycle_points` (exact), and per branch
+`cycle_max_points_per_branch`, `cycle_max_step`, the mesh (Delphi's
+defaults: 4, 4000, 200, 0, 20 x 4). Started AT the Hopf point (decision
+7). Two deviations: the equilibrium budgets count equilibria only (Delphi's
+point budget counted cycles too, which is what separate budgets were meant
+to prevent), and an equilibrium budget lets queued cycle branches run. New
+status `CycleBudget`, outranked by the depth limit and the equilibrium
+budgets; `cycle_branch_ids()`, `cycle_points()`, `cycle_failures()`,
+`current_is_cycle()`. Tests: Delphi's suites 5 and 7 on the Brusselator
+(one cycle branch hanging off the Hopf point at B = 2 to 1e-6, its first
+period 2 pi to 1e-8 where Delphi allowed 1e-3, every orbit at B > 2,
+supercritical), suite 6 recast (it cannot happen here: the diagram holds
+the problem; cycles not asked for leave the equilibria unchanged), and new
+ones: an RK4 integration of every seventh orbit closes over its period to
+1e-6; the cycle point budget exact (10 points, a prefix of the whole
+branch); an equilibrium point budget the equilibria fit in is not used up
+by cycles; a branch budget of 1 leaves the queued cycle branch to run; a
+richer tree (`BrusselatorWithExchange`: the Brusselator plus a decoupled
+transcritical) with a cycle branch off a child at depth 2 on w = B - 2.5
+to 1e-8, and the depth limit outranking a cycle budget. 17 tests in all.
+14 mutations: 12 caught; 2 are guards no model here reaches (Hopf
+deduplication, as Delphi's; cycle branches not harvested), recorded in
+CLAUDE.md. Open: `DiagramRun`, the harness and the baselines (step 4).

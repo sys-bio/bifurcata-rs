@@ -15,7 +15,7 @@ use bifurcata::continuation::ContinuationOptions;
 use bifurcata::diagram::{Diagram, DiagramOptions, DiagramStatus};
 use bifurcata::matrix::Matrix;
 use bifurcata::problem::BifurcationProblem;
-use bifurcata::test_problems::TranscriticalProblem;
+use bifurcata::test_problems::{Brusselator, TranscriticalProblem};
 use bifurcata::types::{BifurcationKind, Branch};
 
 /// du/dt = lambda u - u^3: branches u = 0 and lambda = u^2 (Delphi's
@@ -244,4 +244,244 @@ fn interrupting_keeps_the_branch_being_traced() {
     done.interrupt();
     assert_eq!(done.status(), DiagramStatus::Complete);
     assert_eq!(done.branches().len(), 4);
+}
+
+// ---- Cycles grown from Hopf points (Delphi's suites 5-7) ----
+//
+// The Brusselator is the right case: its Hopf point is at B = 1 + A^2
+// exactly, its determinant A^2 > 0 everywhere means no fold and no branch
+// point, the period at the Hopf is 2 pi / A, and l1 = -1/2 (supercritical:
+// the cycles exist for B ABOVE the Hopf). So the whole diagram is one
+// equilibrium curve (two roots) and one cycle branch, all known in advance.
+
+fn brusselator_options() -> ContinuationOptions {
+    ContinuationOptions { parameter_min: 1.0, parameter_max: 3.5, max_points: 300, ..ContinuationOptions::default() }
+}
+
+fn with_cycles() -> DiagramOptions {
+    DiagramOptions { max_depth: 2, follow_cycles: true, cycle_max_points_per_branch: 40, ..DiagramOptions::default() }
+}
+
+fn brusselator_diagram(dopts: DiagramOptions) -> Diagram<'static> {
+    static PROBLEM: Brusselator = Brusselator;
+    let mut d = Diagram::new(&PROBLEM, &[1.0, 1.5], 1, &Brusselator::equilibrium(1.0, 1.5), brusselator_options(), dopts).unwrap();
+    d.run();
+    d
+}
+
+/// The Brusselator's vector field at A = 1.
+fn brusselator_field(b: f64, x: [f64; 2]) -> [f64; 2] {
+    [1.0 - (b + 1.0) * x[0] + x[0] * x[0] * x[1], b * x[0] - x[0] * x[0] * x[1]]
+}
+
+/// Integrates from `x0` for time `t` by classical RK4; returns the end and
+/// the largest distance from `x0` on the way.
+fn integrate(b: f64, x0: [f64; 2], t: f64, steps: usize) -> ([f64; 2], f64) {
+    let h = t / steps as f64;
+    let (mut x, mut far) = (x0, 0.0f64);
+    let add = |x: [f64; 2], k: [f64; 2], s: f64| [x[0] + s * k[0], x[1] + s * k[1]];
+    for _ in 0..steps {
+        let k1 = brusselator_field(b, x);
+        let k2 = brusselator_field(b, add(x, k1, h / 2.0));
+        let k3 = brusselator_field(b, add(x, k2, h / 2.0));
+        let k4 = brusselator_field(b, add(x, k3, h));
+        x = [x[0] + h / 6.0 * (k1[0] + 2.0 * k2[0] + 2.0 * k3[0] + k4[0]), x[1] + h / 6.0 * (k1[1] + 2.0 * k2[1] + 2.0 * k3[1] + k4[1])];
+        far = far.max(((x[0] - x0[0]).powi(2) + (x[1] - x0[1]).powi(2)).sqrt());
+    }
+    (x, far)
+}
+
+#[test]
+fn the_cycle_branch_a_hopf_point_spawns() {
+    let d = brusselator_diagram(with_cycles());
+    assert_eq!(d.status(), DiagramStatus::Complete, "{}", d.detail());
+    assert!(d.cycle_failures().is_empty(), "{:?}", d.cycle_failures());
+    assert_eq!(d.cycle_branch_ids().len(), 1, "exactly one branch of periodic orbits is grown");
+    let bs = d.branches();
+    assert_eq!(bs.len(), 3, "two equilibrium roots and the cycle branch");
+    let cyc = &bs[d.cycle_branch_ids()[0]];
+    // It hangs off the equilibrium branch that carried the Hopf point, and
+    // records the Hopf point it came from.
+    let parent = &bs[cyc.parent_id.expect("the cycle branch has a parent")];
+    let hopf = parent.bifurcations.iter().find(|i| Some(i.id) == cyc.origin_bifurcation_id).expect("its origin is on the parent");
+    assert_eq!(hopf.kind, BifurcationKind::Hopf);
+    assert!((hopf.point.lambda[1] - Brusselator::hopf_b(1.0)).abs() < 1e-6, "the Hopf point at B = 2: {}", hopf.point.lambda[1]);
+    // Started AT the Hopf point: the period there is 2 pi / omega, omega = A
+    // = 1, to the accuracy of the located Hopf point (Delphi, starting off
+    // it, checked 1e-3).
+    let first = &cyc.points[0];
+    assert!((first.period - 2.0 * std::f64::consts::PI).abs() < 1e-8, "the first orbit's period {:.12} against 2 pi", first.period);
+    assert_eq!(cyc.points.len(), 40, "the cycle branch's own point cap");
+    // Supercritical: every orbit lies above the Hopf point, and the branch
+    // moves away from it.
+    assert!(cyc.points.iter().all(|p| p.lambda[1] > 2.0 - 1e-8), "every orbit at B >= 2");
+    assert!(cyc.points.last().unwrap().lambda[1] > 2.05, "the branch runs out to B = {}", cyc.points.last().unwrap().lambda[1]);
+    // Independently of the collocation: each orbit integrated by RK4 over its
+    // period comes back to where it started, and is not a point.
+    for p in cyc.points.iter().skip(5).step_by(7) {
+        let (end, far) = integrate(p.lambda[1], [p.u[0], p.u[1]], p.period, 4000);
+        let miss = ((end[0] - p.u[0]).powi(2) + (end[1] - p.u[1]).powi(2)).sqrt();
+        assert!(miss < 1e-6 * far.max(1.0) && far > 1e-3, "at B = {:.6}: the orbit closes to {miss:.2e} with an excursion of {far:.3e}", p.lambda[1]);
+    }
+}
+
+#[test]
+fn cycles_not_asked_for() {
+    // Delphi's suite 6 ("asked for but not supplied") cannot happen here: the
+    // diagram holds the problem. Not asked for: the same equilibria, no cycles.
+    let with = brusselator_diagram(with_cycles());
+    let without = brusselator_diagram(DiagramOptions { follow_cycles: false, ..with_cycles() });
+    assert_eq!(without.status(), DiagramStatus::Complete, "{}", without.detail());
+    assert!(without.cycle_branch_ids().is_empty());
+    assert_eq!(without.branches().len(), 2);
+    for (a, b) in without.branches().iter().zip(with.branches()) {
+        assert_eq!(a.points.len(), b.points.len(), "the equilibria do not depend on the cycles");
+    }
+    // At the depth limit a Hopf point is something new left unfollowed.
+    let d = brusselator_diagram(DiagramOptions { max_depth: 0, ..with_cycles() });
+    assert!(d.cycle_branch_ids().is_empty());
+    assert_eq!(d.status(), DiagramStatus::DepthReached, "{}", d.detail());
+}
+
+#[test]
+fn cycles_are_budgeted_apart_from_equilibria() {
+    let whole = brusselator_diagram(with_cycles());
+    let eq = |d: &Diagram| d.branches().iter().filter(|b| !d.cycle_branch_ids().contains(&b.id)).map(|b| b.points.len()).collect::<Vec<_>>();
+    // Delphi's suite 7: a cycle-branch budget of zero grows none and leaves
+    // the equilibria alone, and the diagram says a cycle budget stopped it.
+    let d = brusselator_diagram(DiagramOptions { max_cycle_branches: Some(0), ..with_cycles() });
+    assert!(d.cycle_branch_ids().is_empty(), "a cycle-branch budget of zero suppresses them");
+    assert_eq!(eq(&d), eq(&whole), "while the equilibrium branches are unaffected");
+    assert_eq!(d.status(), DiagramStatus::CycleBudget, "{}", d.detail());
+    assert!(d.status().is_partial());
+    // The cycle point budget is exact, like the equilibria's.
+    let cyc = &whole.branches()[whole.cycle_branch_ids()[0]];
+    let d = brusselator_diagram(DiagramOptions { max_cycle_points: Some(10), ..with_cycles() });
+    assert_eq!(d.status(), DiagramStatus::CycleBudget, "{}", d.detail());
+    assert_eq!(d.cycle_points(), 10);
+    let cut = &d.branches()[d.cycle_branch_ids()[0]];
+    assert_eq!(cut.points.len(), 10);
+    assert!(cut.points.iter().zip(&cyc.points).all(|(p, q)| p.u == q.u && p.period == q.period), "the start of the whole cycle branch");
+    assert_eq!(eq(&d), eq(&whole));
+    let d = brusselator_diagram(DiagramOptions { max_cycle_points: Some(0), ..with_cycles() });
+    assert!(d.cycle_branch_ids().is_empty());
+    assert_eq!(d.status(), DiagramStatus::CycleBudget, "{}", d.detail());
+    // The equilibrium budgets count equilibria only: a point budget the
+    // equilibria fit in, which the cycle branch alone would exceed, is not
+    // reached.
+    let eq_points = whole.total_points();
+    assert_eq!(eq_points, eq(&whole).iter().sum::<usize>());
+    let d = brusselator_diagram(DiagramOptions { max_total_points: Some(eq_points + 1), ..with_cycles() });
+    assert_eq!(d.status(), DiagramStatus::Complete, "{}", d.detail());
+    assert!(eq_points + 1 < eq_points + cyc.points.len());
+    assert_eq!(d.cycle_points(), cyc.points.len());
+}
+
+#[test]
+fn an_equilibrium_budget_leaves_queued_cycles_to_run() {
+    // A branch budget of 1 stops the equilibria after the first root, which
+    // carries the Hopf point: the cycle branch queued from it still runs, on
+    // its own budget, and the status names the equilibrium budget.
+    let whole = brusselator_diagram(with_cycles());
+    assert!(whole.branches()[0].bifurcations.iter().any(|i| i.kind == BifurcationKind::Hopf), "the first root carries the Hopf point");
+    let d = brusselator_diagram(DiagramOptions { max_branches: Some(1), ..with_cycles() });
+    assert_eq!(d.status(), DiagramStatus::BranchBudget, "{}", d.detail());
+    assert_eq!(d.cycle_branch_ids(), &[1]);
+    assert_eq!(d.branches().len(), 2);
+    assert_eq!(d.queued(), 1, "the second root waits");
+    assert_eq!(d.branches()[1].parent_id, Some(0));
+}
+
+#[test]
+fn ids_stay_unique_with_cycles() {
+    let d = brusselator_diagram(with_cycles());
+    let bs = d.branches();
+    assert_eq!(bs.iter().map(|b| b.id).collect::<Vec<_>>(), (0..bs.len()).collect::<Vec<_>>());
+    let mut ids: Vec<usize> = bs.iter().flat_map(|b| b.bifurcations.iter().map(|i| i.id)).collect();
+    let n = ids.len();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), n);
+}
+
+/// The Brusselator (A = 1, B the parameter) with a decoupled transcritical
+/// w' = (B - 2.5) w - w^2: the root branch w = 0 carries the Hopf point at
+/// B = 2 and a branch point at B = 2.5; the child w = B - 2.5 carries its own
+/// Hopf point at B = 2 (the w block's eigenvalue there, -(B - 2.5) = 0.5, is
+/// real, so the imaginary pair is the Brusselator's alone). A cycle grown
+/// from the child's Hopf point keeps w = B - 2.5 along every orbit: w is
+/// decoupled and sits at its equilibrium.
+struct BrusselatorWithExchange;
+
+impl BifurcationProblem for BrusselatorWithExchange {
+    fn state_dim(&self) -> usize {
+        3
+    }
+    fn parameter_count(&self) -> usize {
+        1
+    }
+    fn residual(&self, u: &[f64], l: &[f64], r: &mut [f64]) {
+        let (x, y, w, b) = (u[0], u[1], u[2], l[0]);
+        r[0] = 1.0 - (b + 1.0) * x + x * x * y;
+        r[1] = b * x - x * x * y;
+        r[2] = (b - 2.5) * w - w * w;
+    }
+    fn jacobian(&self, u: &[f64], l: &[f64], j: &mut Matrix) {
+        let (x, y, w, b) = (u[0], u[1], u[2], l[0]);
+        *j = Matrix::from_row_major(3, 3, &[-(b + 1.0) + 2.0 * x * y, x * x, 0.0, b - 2.0 * x * y, -x * x, 0.0, 0.0, 0.0, b - 2.5 - 2.0 * w]);
+    }
+}
+
+fn exchange_diagram(dopts: DiagramOptions) -> Diagram<'static> {
+    static PROBLEM: BrusselatorWithExchange = BrusselatorWithExchange;
+    let mut d = Diagram::new(&PROBLEM, &[1.5], 0, &[1.0, 1.5, 0.0], brusselator_options(), dopts).unwrap();
+    d.run();
+    d
+}
+
+#[test]
+fn cycles_from_hopf_points_on_child_branches() {
+    let d = exchange_diagram(with_cycles());
+    assert_eq!(d.status(), DiagramStatus::Complete, "{}", d.detail());
+    let bs = d.branches();
+    let ids = d.cycle_branch_ids();
+    assert_eq!(ids.len(), 2, "one cycle branch from the root's Hopf point, one from the child's");
+    assert_eq!(bs.len() - ids.len(), 4, "two roots, two children of the branch point at B = 2.5");
+    let depth_of = |b: &Branch| {
+        let (mut k, mut at) = (0, b.parent_id);
+        while let Some(p) = at {
+            at = bs[p].parent_id;
+            k += 1;
+        }
+        k
+    };
+    let mut depths: Vec<usize> = ids.iter().map(|&i| depth_of(&bs[i])).collect();
+    depths.sort();
+    assert_eq!(depths, [1, 2], "a cycle branch is one level below the branch carrying its Hopf point");
+    for &i in ids {
+        let c = &bs[i];
+        let w = if depth_of(c) == 1 { |_: f64| 0.0 } else { |b: f64| b - 2.5 };
+        let worst = c.points.iter().map(|p| (p.u[2] - w(p.lambda[0])).abs()).fold(0.0, f64::max);
+        assert!(worst < 1e-8, "cycle branch {i}: w on its closed form to {worst:.2e}");
+        assert!((c.points[0].period - 2.0 * std::f64::consts::PI).abs() < 1e-8, "cycle branch {i} starts at period 2 pi: {}", c.points[0].period);
+        assert!(c.points.iter().all(|p| p.lambda[0] > 2.0 - 1e-8));
+    }
+    // The children lie on w = B - 2.5.
+    let worst = bs.iter().filter(|b| b.parent_id.is_some() && !ids.contains(&b.id)).flat_map(|b| b.points.iter()).map(|p| (p.u[2] - (p.lambda[0] - 2.5)).abs()).fold(0.0, f64::max);
+    assert!(worst < 1e-8, "the children on w = B - 2.5 to {worst:.2e}");
+}
+
+#[test]
+fn the_depth_limit_outranks_a_cycle_budget() {
+    // Depth 1 with no cycles allowed: the root's Hopf point is refused by the
+    // cycle budget, and the child's (new, at depth 1 = the limit) by the depth
+    // limit. The depth limit is the one reported: what it cut is the larger
+    // part of what is missing (whole equilibrium subtrees could be).
+    let d = exchange_diagram(DiagramOptions { max_depth: 1, max_cycle_branches: Some(0), ..with_cycles() });
+    assert!(d.cycle_branch_ids().is_empty());
+    assert_eq!(d.branches().len(), 4);
+    assert_eq!(d.status(), DiagramStatus::DepthReached, "{}", d.detail());
+    // At depth 2 only the cycle budget is left to report.
+    let d = exchange_diagram(DiagramOptions { max_depth: 2, max_cycle_branches: Some(0), ..with_cycles() });
+    assert_eq!(d.status(), DiagramStatus::CycleBudget, "{}", d.detail());
 }
