@@ -49,9 +49,21 @@ fn diagram<'a>(problem: &'a dyn BifurcationProblem, dopts: DiagramOptions) -> Di
     d
 }
 
-/// The worst |residual of the closed form| over every child branch's points.
+/// The worst |residual of the closed form| over every child branch's points,
+/// except a point within 1e-5 of a branch point located on its branch: ON a
+/// crossing the residual is quadratic, so a step that lands there (accepted
+/// through the engine's branch-point rule) satisfies the equations to
+/// tolerance while lying up to about that distance off either curve.
 fn worst_on_children(branches: &[Branch], f: impl Fn(f64, f64) -> f64) -> f64 {
-    branches.iter().filter(|b| b.parent_id.is_some()).flat_map(|b| b.points.iter()).map(|p| f(p.u[0], p.lambda[0]).abs()).fold(0.0, f64::max)
+    branches
+        .iter()
+        .filter(|b| b.parent_id.is_some())
+        .flat_map(|b| {
+            let crossings: Vec<(f64, f64)> = b.bifurcations.iter().filter(|i| i.kind == BifurcationKind::BranchPoint).map(|i| (i.point.u[0], i.point.lambda[0])).collect();
+            b.points.iter().filter(move |p| !crossings.iter().any(|&(u, l)| (p.u[0] - u).abs().max((p.lambda[0] - l).abs()) < 1e-5))
+        })
+        .map(|p| f(p.u[0], p.lambda[0]).abs())
+        .fold(0.0, f64::max)
 }
 
 #[test]
@@ -883,13 +895,13 @@ fn curved_curves_reached_several_ways_are_traced_once() {
     assert!(delphi.branches().len() > 10, "{} branches without the check", delphi.branches().len());
 }
 
-/// u' = u (0.3 lambda - u): u = 0 and u = 0.3 lambda cross at 16.7 degrees.
-/// A shallow crossing must not be taken for the same curve: the child leaves
-/// the origin heading only 16.7 degrees off the trivial branch. (With the
-/// engine's default 30-degree step acceptance, the child continued down
-/// through the origin JUMPS onto the trivial branch: two branches crossing
-/// at less than `max_tangent_angle_deg` cannot be told apart by the engine.
-/// The test uses 10 degrees, to test the diagram, not that.)
+/// u' = u (k lambda - u): u = 0 and u = k lambda cross at atan(k) (16.7
+/// degrees at k = 0.3). A shallow crossing must not be taken for the same
+/// curve: the child leaves the origin heading only 16.7 degrees off the
+/// trivial branch. (In M8 the child continued down through the origin
+/// jumped onto the trivial branch; first put down to the angle, it was the
+/// engine's branch-point rule never firing for one state, and never below a
+/// 10-degree turn; see `steps_through_a_shallow_crossing_stay_on_their_branch`.)
 struct ShallowCrossing;
 
 impl BifurcationProblem for ShallowCrossing {
@@ -909,7 +921,7 @@ impl BifurcationProblem for ShallowCrossing {
 
 #[test]
 fn a_shallow_crossing_is_not_the_same_curve() {
-    let o = ContinuationOptions { parameter_min: -1.0, parameter_max: 1.5, max_points: 400, max_tangent_angle_deg: 10.0, ..ContinuationOptions::default() };
+    let o = ContinuationOptions { parameter_min: -1.0, parameter_max: 1.5, max_points: 400, ..ContinuationOptions::default() };
     let mut d = Diagram::new(&ShallowCrossing, &[-0.5], 0, &[0.0], o, DiagramOptions::default()).unwrap();
     assert_eq!(d.run(), DiagramStatus::Complete, "{}", d.detail());
     let trivial = |u: &[f64], _: f64| u[0].abs();

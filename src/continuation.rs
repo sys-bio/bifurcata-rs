@@ -313,9 +313,15 @@ impl NonlinearSystem for PalcSystem<'_> {
 /// parameter continuation (§5.1).
 /// Below this reciprocal condition of [DG; tau^T], check for a branch point.
 const BRANCH_POINT_RCOND: f64 = 1e-4;
-/// DG's second-smallest singular value below this fraction of its largest:
-/// a two-dimensional null space, so a branch point.
+/// DG's smallest singular value below this fraction of its largest (with two
+/// or more rows): a two-dimensional null space, so a branch point.
 const BRANCH_POINT_SIGMA: f64 = 1e-4;
+/// ... and below this fraction of its value at the previous point: it has
+/// collapsed there, which a badly scaled model's never does.
+const BRANCH_POINT_COLLAPSE: f64 = 1e-2;
+/// The tangent must have turned by more than this (degrees) for the
+/// branch-point rule to replace it.
+const BRANCH_POINT_TURN_DEG: f64 = 1.0;
 
 fn bordered_jacobian(system: &dyn DefiningSystem, x: &[f64], border: &[f64]) -> Matrix {
     let n = system.system_dim();
@@ -582,6 +588,16 @@ impl<S: DefiningSystem> ContinuationEngine<S> {
     /// travel, which prevents the reversal that plagues naive implementations
     /// at folds (§5.1).
     fn compute_tangent(&self, x: &[f64], tau_ref: &[f64]) -> Result<Vec<f64>, SolveStatus> {
+        self.compute_tangent_with(x, tau_ref, true)
+    }
+
+    /// `through_branch_points`: whether the branch-point rule below may
+    /// replace the solve's tangent. Not in location trials: there the
+    /// solve's own tangent turning is what reveals a trial that converged
+    /// onto the crossing branch (`correct_on_branch`), and the rule's
+    /// tangent continuity would hide it (an M8 follow-up: with the rule
+    /// firing there, PP2's branch point at 0.6 was located 7.5e-8 off).
+    fn compute_tangent_with(&self, x: &[f64], tau_ref: &[f64], through_branch_points: bool) -> Result<Vec<f64>, SolveStatus> {
         let m = bordered_jacobian(self.sys(), x, tau_ref);
         let shape = if self.options.use_condensation { self.system.block_shape() } else { None };
         let (lu, _declined) = Factorization::new(&m, shape);
@@ -595,16 +611,22 @@ impl<S: DefiningSystem> ContinuationEngine<S> {
             return Err(SolveStatus::fail(SolveCode::SingularJacobian, "the tangent computation produced a zero vector"));
         }
         // Near a branch point the solve's tangent can swing towards the
-        // crossing branch. Step in only when BOTH signs are there: the solve
-        // is ill-conditioned with a sharp turn, AND DG has a two-dimensional
-        // near-null space. Badly scaled models are routinely ill-conditioned
-        // but turn by a degree or less per step (Morris-Lecar, Tyson 2001);
-        // at PP2's crossing the turn was 29.6 degrees, just inside the 30
-        // degree acceptance limit, and 48 degrees.
+        // crossing branch. Step in when the solve is ill-conditioned, the
+        // tangent turned, AND DG has a two-dimensional near-null space (see
+        // `tangent_through_branch_point`, which is what keeps badly scaled
+        // models out: Morris-Lecar and Tyson 2001 are routinely
+        // ill-conditioned). At PP2's crossing the turn was 29.6 degrees, just
+        // inside the 30-degree acceptance limit. The turn bar was a third of
+        // that limit until an M8 follow-up: at a crossing of angle theta the
+        // swing towards the other branch is at most about theta, so below 10
+        // degrees the rule could never fire while the limit let the swing
+        // through (u = 0.1 lambda against u = 0: 182 of 480 starts ended on
+        // the wrong branch; with a 1-degree bar, none).
         let turn = dot(&tau, tau_ref).clamp(-1.0, 1.0).acos().to_degrees();
-        if self.system.branch_point_tangent_rule()
+        if through_branch_points
+            && self.system.branch_point_tangent_rule()
             && lu.reciprocal_condition() < BRANCH_POINT_RCOND
-            && turn > self.options.max_tangent_angle_deg / 3.0
+            && turn > BRANCH_POINT_TURN_DEG
             && let Some(through) = self.tangent_through_branch_point(&m, tau_ref)
         {
             return Ok(through);
@@ -618,19 +640,49 @@ impl<S: DefiningSystem> ContinuationEngine<S> {
     /// often the crossing branch's. Tangent continuity is the remedy: the
     /// previous tangent projected onto that null space, so the curve goes
     /// straight through on the branch it was on. Applied only when DG's
-    /// second-smallest singular value is genuinely tiny against its largest,
-    /// so a fold (one-dimensional null space) or a merely badly scaled
-    /// problem is left to the ordinary solve.
+    /// smallest singular value (its (N-1)-th) is tiny AND has collapsed
+    /// against its value one step back, so a fold (one-dimensional null
+    /// space) or a merely badly scaled problem is left to the ordinary solve.
     ///
     /// Found in M4: a child branch started `initial_step` from its branch
     /// point and stepping back by `initial_step` lands ON the point, and
     /// PP2's fish-only branch then left along the trivial one - the jump the
-    /// Delphi baseline `ant_pp2_switch` records.
+    /// Delphi baseline `ant_pp2_switch` records. A step that lands within
+    /// about a hundredth of a step of the branch point is then accepted
+    /// there, a point that satisfies the equations to tolerance (the residual
+    /// is quadratic at a crossing) without lying on either curve to more
+    /// than that distance.
     fn tangent_through_branch_point(&self, m: &Matrix, tau_ref: &[f64]) -> Option<Vec<f64>> {
         let n = self.n;
+        if n < 2 {
+            return None;
+        }
         let dg = Matrix::from_fn(n - 1, n, |i, j| m[(i, j)]);
         let (_, s, vt) = svd_full(&dg).ok()?;
-        if s.len() < n - 1 || n < 2 || s[n - 2] > BRANCH_POINT_SIGMA * s[0] {
+        if s.len() < n - 1 {
+            return None;
+        }
+        // A two-dimensional null space, by two tests. (1) DG's smallest
+        // singular value has COLLAPSED against its value at the point the
+        // step came from: a badly scaled model (Morris-Lecar's voltage ~60
+        // against a gating variable ~0.01) has a small one all along the
+        // branch, with no branch point anywhere, which (2) alone let through
+        // once the turn threshold was lowered. The collapse scales as the
+        // landing's distance from the branch point over the step (PP2's
+        // crossing: 7.1e-6 against 0.049, 1.5e-4), so its bar is looser.
+        // (2) M4's: tiny against DG's largest at x. With ONE row (a
+        // one-state problem) DG has a single singular value, and (2) compared
+        // it with itself and never fired (an M8 follow-up found a
+        // transcritical-type child jumping branches): there (1) decides.
+        // Equilibrating DG instead of (1) hides a branch point: there a ROW
+        // of DG vanishes, and row scaling restores it.
+        let mut prev = Matrix::zeros(n - 1, n);
+        self.system.jacobian(&self.x, &mut prev);
+        let (_, sp, _) = svd_full(&prev).ok()?;
+        let collapsed = sp.len() >= n - 1 && s[n - 2] <= BRANCH_POINT_COLLAPSE * sp[n - 2];
+        let tiny = n - 1 < 2 || s[n - 2] <= BRANCH_POINT_SIGMA * s[0];
+        let two_dimensional = collapsed && tiny;
+        if !two_dimensional {
             return None;
         }
         // Rows n-2 and n-1 of V^T span the near-null space.
@@ -1139,7 +1191,7 @@ impl<S: DefiningSystem> ContinuationEngine<S> {
     /// and reported the branch point at 0.5961 — a point on the trivial branch.
     fn correct_on_branch(&self, x_a: &[f64], tau_a: &[f64], ds: f64) -> Option<(Vec<f64>, Vec<f64>)> {
         let (x, _) = self.correct_palc(x_a, tau_a, ds).ok()?;
-        let tau = self.compute_tangent(&x, tau_a).ok()?;
+        let tau = self.compute_tangent_with(&x, tau_a, false).ok()?;
         (dot(&tau, tau_a) >= self.options.max_tangent_angle_deg.to_radians().cos()).then_some((x, tau))
     }
 
@@ -1191,8 +1243,13 @@ impl<S: DefiningSystem> ContinuationEngine<S> {
             Ok(mut info) => {
                 // The tangent we arrived on: at a branch point two curves cross,
                 // and which one to switch onto is defined by which one we came
-                // in along. Only the engine knows it.
-                info.point.tangent = best_tau;
+                // in along. Only the engine knows it. The trials' tangents are
+                // the plain solve's (see `compute_tangent_with`), which AT a
+                // branch point is whatever rounding makes it: the arrival is
+                // recorded through the branch-point rule (tangent continuity),
+                // so the switcher and the diagram's retrace check read the
+                // branch's own direction.
+                info.point.tangent = self.compute_tangent(&best_x, tau_a).unwrap_or(best_tau);
                 info.point.raw_x = best_x;
                 info.id = self.next_bifurcation_id;
                 self.next_bifurcation_id += 1;

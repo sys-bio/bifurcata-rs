@@ -307,7 +307,7 @@ follow-ups listed. M8 is complete.
 
 The two engine problems M8 found, worked on after the milestone.
 
-**Follow-up 1** (this commit): the engine's `initialise` now refuses a
+**Follow-up 1** (commit 1a09a4d): the engine's `initialise` now refuses a
 start it cannot correct onto the curve. It ignored the correction's
 outcome (Delphi's design), so a start with no equilibrium near it began a
 branch of one point that was not a solution. The criterion is the scaled
@@ -325,3 +325,41 @@ two new in `tests/continuation.rs` (a start with no equilibrium refused,
 and `EquilibriumRun` returning no start; a start 5% off still corrected),
 the diagram's no-start test updated. 3 mutations on the full suite with
 `antimony`: 2 caught, the margin survives (recorded).
+
+**Follow-up 2** (this commit): branch-jumping at crossings. Step 5's
+diagnosis ("the engine cannot tell apart branches crossing below its
+30-degree acceptance") was wrong. Traced step by step: the child's first
+step lands ON the branch point (within 1e-9; the residual is quadratic
+there, so the corrector stops on neither curve), the tangent there comes
+from an ill-conditioned solve and swings towards the other branch (11
+degrees in the case found), and the next step leaves along it. The
+engine's M4 branch-point rule (tangent continuity through the point) is
+meant for exactly this and had two gaps: for ONE state its
+two-dimensional-null-space test compared DG's only singular value with
+itself and never fired; and its turn bar (10 degrees) is above the
+largest swing a crossing under 10 degrees can produce. (Follow-up 1's
+scaled start correction had hidden the found case by luck: the landing
+moved by 1e-9.) A sweep of 120 starts landing within 3e-8 of the
+crossing, offsets and tangents perturbed: 2, 6 and 20 jumps at 45, 16.7
+and 5.7 degrees for one state, 4 and 16 at 16.7 and 5.7 for two. Fixed:
+turn bar 1 degree; the null-space test is DG's smallest singular value
+COLLAPSED against the previous point's (1e-2), and for two or more rows
+also tiny against DG's largest (M4's 1e-4). Tried and dropped on the way:
+the lower bar alone (Morris-Lecar and Tyson moved: badly scaled, their
+small singular value is small everywhere), and equilibrating DG (it hid
+PP2's branch point, where a row of DG vanishes). Also needed: the rule
+kept out of location trials (PP2's branch point was located 7.5e-8 off),
+and the tangent recorded at a located branch point taken through the
+rule (the diagram's retrace check traced the curved model's curves twice
+without it). Every baseline unchanged; all 1440 probe starts and the
+regression test's 720 stay on their branch; the shallow-crossing diagram
+test back at the default 30 degrees; the pitchfork test exempts the one
+point accepted at its crossing (6e-6 off the parabola, within tolerance
+of the equations). README's "branches crossing at a shallow angle"
+caveat removed. 7 mutations on the full suite with `antimony`, 6 caught
+(no collapse test: Morris-Lecar and Tyson's baselines; the collapse bar at
+1e-4: PP2's diagram and switching tests; the old turn bar or the n = 1
+test against itself: the sweep; the rule in location trials: PP2's closed
+form; the arrival tangent unruled: the curved diagram). M4's tiny-against-
+the-largest test survives: the collapse test alone covers every case here;
+kept as a guard for two or more rows.

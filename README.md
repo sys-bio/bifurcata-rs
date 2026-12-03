@@ -165,10 +165,6 @@ browser.
   equilibria and grows cycles from Hopf points; it does not yet launch
   two-parameter curves from the folds and Hopf points it finds, nor switch
   on cycle branches.
-- **Branches crossing at a shallow angle** (below the step acceptance
-  angle, 30 degrees by default) cannot be told apart by the continuation,
-  which may step from one onto the other; lower `maxTangentAngleDeg` for
-  such a model.
 
 ## How well it agrees
 

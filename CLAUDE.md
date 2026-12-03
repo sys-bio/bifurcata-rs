@@ -208,10 +208,13 @@ sync never breaks its implementation.
   branch, just inside the 30-degree acceptance. The engine's
   `tangent_through_branch_point` now takes the previous tangent projected
   onto DG's two-dimensional near-null space, but only when the solve is
-  ill-conditioned (rcond < 1e-4) AND turns by more than a third of the angle
-  limit AND DG's second singular value is tiny. All three: badly scaled
-  models (Morris-Lecar, Tyson 2001) are ill-conditioned routinely but turn
-  under a degree, and projecting there moved their baselines.
+  ill-conditioned (rcond < 1e-4) AND the tangent turned AND DG's smallest
+  singular value is tiny. Badly scaled models (Morris-Lecar, Tyson 2001)
+  are ill-conditioned routinely, and projecting there moved their
+  baselines; in M4 a turn bar of a third of the angle limit kept them out.
+  Since an M8 follow-up the bar is 1 degree and they are kept out by DG's
+  smallest singular value having COLLAPSED against the previous point's
+  (see "Branch-point rule: the n = 1 and shallow-crossing gaps").
 - **The Antimony Jacobian is a five-point stencil** (M4), not websim's
   three-point `reduced_jacobian`. Codim-2 defining functions are built from
   the Jacobian, so its noise is their noise: with three points Newton could
@@ -618,11 +621,44 @@ sync never breaks its implementation.
   the sibling exclusion, BranchPoint-only and no-cycle-branch filters are
   guards no test here reaches (in every model the first sibling heads away
   from B). PP2's diagram is unchanged.
-- **The engine cannot tell apart branches crossing at less than
-  `max_tangent_angle_deg`** (30 by default): u = 0 and u = 0.3 lambda cross
-  at 16.7 degrees, and the child continued back through the crossing jumps
-  onto u = 0, accepted as a step. Found by the shallow-crossing test (which
-  uses 10 degrees). Not the diagram's; worth knowing.
+- **A child jumping branches at a shallow crossing** (M8 step 5): u = 0
+  and u = 0.3 lambda cross at 16.7 degrees, and the child continued back
+  through the crossing ended on u = 0. Put down at first to the 30-degree
+  step acceptance; it was the branch-point rule's gaps (next entry), fixed
+  in an M8 follow-up, and the test now runs at the default 30 degrees.
+- **Branch-point rule: the n = 1 and shallow-crossing gaps** (M8 follow-up
+  2). A step that lands ON a branch point (within ~1e-9: the residual is
+  quadratic there, the corrector stops on neither curve) computes its
+  tangent from an ill-conditioned solve that can swing towards the crossing
+  branch, and the next step leaves along it. The rule meant for this had
+  two gaps. (1) For ONE state DG is 1 x 2, has a single singular value,
+  and "second-smallest tiny against the largest" compared it with itself:
+  never fired. (2) The turn bar (a third of the 30-degree limit): at a
+  crossing of angle theta the swing is at most ~theta, so below 10 degrees
+  it never fired while the limit let the swing through. Measured by a
+  sweep of 120 starts landing within 3e-8 of the crossing (perturbed
+  offsets and tangents; `steps_through_a_shallow_crossing_stay_on_their_
+  branch`): before, 2 jumped at 45 degrees, 6 and 4 at 16.7, 20 and 16 at
+  5.7 (one and two states); after, none. Lowering the bar alone let
+  Morris-Lecar and Tyson through (their small singular value is small all
+  along the branch: badly scaled, not singular); equilibrating DG instead
+  hid PP2's branch point (there a ROW of DG vanishes and row scaling puts
+  it back). What works: DG's smallest singular value COLLAPSED against the
+  previous point's (bar 1e-2: it scales as landing distance over step,
+  1.5e-4 at PP2's crossing), and for two or more rows also tiny against
+  DG's largest (1e-4, M4's); turn bar 1 degree. Two more pieces were
+  needed: the rule is kept OUT of location trials (their own tangent
+  turning is what reveals a trial on the crossing branch; with the rule
+  there PP2's branch point at 0.6 was located 7.5e-8 off), and the
+  tangent RECORDED at a located branch point goes through the rule (the
+  plain solve there is arbitrary; the switcher and the diagram's retrace
+  check read it). A step landing within ~a hundredth of a step of a branch
+  point is now accepted there (it was rejected and halved when the rule
+  failed to fire), a point on neither curve to better than that distance:
+  the closed-form checks exempt points within 1e-5 of a located branch
+  point. No baseline moved. Mutation-tested (7): M4's tiny-against-the-largest test is
+  a guard no test reaches (the collapse test alone covers every case
+  here); every other piece is caught.
 - **PP2's whole diagram on its closed forms** (M8 step 5, hand-coded, no
   Antimony): every branch on one of its three curves to 1e-8 (points ON a
   crossing exempt, as above); every bifurcation at its closed-form place to
@@ -654,9 +690,8 @@ sync never breaks its implementation.
 
 **M8 is done, and with it the plan's milestones** (stages 0-6 of the
 specification). No milestone is planned beyond it: the next work is the
-user's choice, among the follow-ups below (branch-jumping at shallow
-crossings first; the other M8 finding, `initialise` not checking its
-correction, is fixed), the specification's later items (curves launched from
+user's choice, among the follow-ups below (both engine problems M8 found
+are fixed), the specification's later items (curves launched from
 the diagram's folds and Hopf points; switching on cycle branches, at a
 period doubling or a branch point of cycles; homoclinic and
 Neimark-Sacker curves from BT and ZH points), or the C API project's needs.
@@ -664,10 +699,8 @@ websim (M5) was a prototype: the focus is the library.
 
 Small M8 follow-ups, to fit in where convenient:
 
-- branch-jumping at **shallow crossings** (below `max_tangent_angle_deg`;
-  see "The engine cannot tell apart branches crossing"): a check against
-  the crossing branch's known direction at a located branch point would
-  catch it;
+- ~~branch-jumping at shallow crossings~~: done (see "Branch-point rule:
+  the n = 1 and shallow-crossing gaps");
 
 - ~~the engine's `initialise` should fail when its correction does~~:
   done (see "The start is checked");
