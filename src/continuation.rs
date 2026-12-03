@@ -827,9 +827,29 @@ impl<S: DefiningSystem> ContinuationEngine<S> {
         // and step): the augmented matrix is then singular, and the
         // Levenberg–Marquardt fallback solves G = 0 in the least-squares sense.
         // In practice x0 comes from a steady-state solve and is already on the
-        // curve; this is a safety net, and its outcome is judged by the tangent.
+        // curve; this is a safety net. If x is still well off the curve there
+        // is nothing to continue: an error, not a branch of one point that is
+        // not a solution (which this once started, judging the start by its
+        // tangent alone; M8 found a diagram calling that "complete"). "Well
+        // off" is the looser acceptance the corrector uses when its step
+        // collapses, sqrt(tol_residual) scaled, so only a start clearly off
+        // the curve is refused. Unscaled, the two cycle-curve baselines'
+        // starts (located points handed on) read 4e-10 and 8e-6 against
+        // 1e-10 and needed it; scaled, both now pass the full tolerance and
+        // no test here needs the margin. Kept as a guard for a start that is
+        // close but not correctable to the full tolerance by the
+        // least-squares fallback in the iterations allowed.
+        // Scaled as every later step is (by DG's row norms): unscaled, a start
+        // on the curve to rounding in a model with rates of 1e12 reads 4e-4.
+        self.set_typical_from_jacobian(x0);
         let zero = vec![0.0; self.n];
-        let _ = self.newton.solve(&PalcSystem { system: self.sys(), x_prev: x0, tau: &zero, ds: 0.0 }, &mut x);
+        if let Err(e) = self.newton.solve(&PalcSystem { system: self.sys(), x_prev: x0, tau: &zero, ds: 0.0 }, &mut x)
+            && !(e.residual_norm.is_finite() && e.residual_norm <= self.options.tol_residual.sqrt())
+        {
+            let status = SolveStatus { detail: format!("the starting point could not be corrected onto the curve: {}", e.detail), ..e };
+            self.last_status = status.clone();
+            return Err(status);
+        }
 
         let tau = match self.initial_tangent(&x, direction) {
             Ok(t) => t,

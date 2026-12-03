@@ -290,7 +290,7 @@ and the cycle filter are guards no model reaches, and a looser match
 radius is not pinned (recorded in CLAUDE.md). PP2's baselines unchanged.
 Open: step 6 (README, the plan's table, CLAUDE.md).
 
-**Step 6** (this commit). README: the automatic diagram among what the
+**Step 6** (commit d11b67f). README: the automatic diagram among what the
 library does (duplicates both ways, the budgets, stepping), the `diagram`
 command and its options, exit code 1 for a budget, a Rust example
 (`DiagramRun`, and stepping a `Diagram` yourself), the agreement with
@@ -302,3 +302,26 @@ branches) and branch-jumping at shallow crossings. The plan (websim
 the `diag*` baselines, and the M8 row marked done. CLAUDE.md: M8 done,
 the plan's milestones complete, the next work left to the user with the
 follow-ups listed. M8 is complete.
+
+## Follow-ups
+
+The two engine problems M8 found, worked on after the milestone.
+
+**Follow-up 1** (this commit): the engine's `initialise` now refuses a
+start it cannot correct onto the curve. It ignored the correction's
+outcome (Delphi's design), so a start with no equilibrium near it began a
+branch of one point that was not a solution. The criterion is the scaled
+residual after the correction, refused above sqrt(tol_residual) (the
+corrector's own looser acceptance); and the correction is now scaled by
+DG's row norms like every later step (unscaled, a start on the curve to
+rounding in a model with rates of 1e12 read 4e-4). Tried first: refusing
+whenever Newton did not converge, which failed the two cycle-curve
+baselines' starts (scaled residuals 4e-10 and 8e-6 unscaled); with the
+scaling those now pass strictly too, so the margin is kept as a guard (its
+mutation survives). Every baseline unchanged. The diagram's step-4
+workaround (dropping one-point branches that failed at once) removed; a
+diagram whose roots will not start now reports the engine's reason. Tests:
+two new in `tests/continuation.rs` (a start with no equilibrium refused,
+and `EquilibriumRun` returning no start; a start 5% off still corrected),
+the diagram's no-start test updated. 3 mutations on the full suite with
+`antimony`: 2 caught, the margin survives (recorded).

@@ -243,6 +243,8 @@ pub struct Diagram<'a> {
     declined: Rc<std::cell::RefCell<Vec<Declined>>>,
     switch_failures: Vec<String>,
     cycle_failures: Vec<String>,
+    /// Why the last root task would not start.
+    root_failure: Option<String>,
     next_bifurcation_id: usize,
     equilibrium_branches: usize,
     total_points: usize,
@@ -293,6 +295,7 @@ impl<'a> Diagram<'a> {
             declined: Rc::new(std::cell::RefCell::new(Vec::new())),
             switch_failures: Vec::new(),
             cycle_failures: Vec::new(),
+            root_failure: None,
             next_bifurcation_id: 0,
             equilibrium_branches: 0,
             total_points: 0,
@@ -505,6 +508,9 @@ impl<'a> Diagram<'a> {
             if let Err(e) = started {
                 if cycle {
                     self.cycle_failures.push(format!("the cycle branch from the Hopf point on branch {} would not start: {e}", task.parent.unwrap_or(0)));
+                } else if task.parent.is_none() {
+                    // Kept for the Failed detail, should no root start.
+                    self.root_failure = Some(e.detail.clone());
                 }
                 continue;
             }
@@ -516,7 +522,7 @@ impl<'a> Diagram<'a> {
             // Equilibria left waiting (or one cut short) by an equilibrium budget.
             stop
         } else if self.branches.is_empty() {
-            let why = self.switch_failures.last().map(|f| format!(" ({f})")).unwrap_or_default();
+            let why = self.root_failure.as_ref().map(|f| format!(": {f}")).unwrap_or_default();
             (DiagramStatus::Failed, format!("the starting point could not be continued in either direction{why}"))
         } else if self.depth_cut {
             (DiagramStatus::DepthReached, format!("every branch was followed to the depth limit of {}", self.dopts.max_depth))
@@ -535,24 +541,6 @@ impl<'a> Diagram<'a> {
         let Some(current) = self.current.take() else { return };
         self.next_bifurcation_id = current.engine.next_bifurcation_id();
         let mut branch = current.engine.into_branch();
-        // A branch that failed without leaving its first point never started:
-        // the engine's initialise judges a start by its tangent alone, so an
-        // uncorrected start (no equilibrium there at all) begins a "branch" of
-        // one point that is not on the curve. Not filed; the reason is kept.
-        if branch.points.len() <= 1 && matches!(branch.termination, TerminationReason::StepTooSmall | TerminationReason::CorrectorFailed) {
-            let what = match (current.cycle, branch.parent_id) {
-                (true, Some(parent)) => format!("the cycle branch from the Hopf point on branch {parent}"),
-                (false, Some(parent)) => format!("the branch from the branch point on branch {parent}"),
-                _ => "a root branch".to_owned(),
-            };
-            let why = format!("{what} did not leave its starting point: {}", branch.termination_detail);
-            if current.cycle {
-                self.cycle_failures.push(why);
-            } else {
-                self.switch_failures.push(why);
-            }
-            return;
-        }
         // Cut short by the diagram (a point budget, or the caller), not ended
         // by the continuation: say so rather than leave it "running".
         if branch.termination == TerminationReason::Running {

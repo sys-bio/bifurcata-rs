@@ -595,14 +595,14 @@ fn a_diagram_that_cannot_start_is_an_error() {
     let r = run.run();
     let e = r.err().expect("no equilibrium, no diagram");
     assert!(e.detail.contains("would not start"), "{}", e.detail);
-    // With the engine's reason: its start is judged by the tangent alone, so
-    // each root "started" at a point that is not an equilibrium and failed
-    // at once; neither is filed as a branch.
-    assert!(e.detail.contains("did not leave its starting point"), "{}", e.detail);
+    // With the engine's reason: its initialise refuses a start it cannot
+    // correct onto the curve (until the M8 follow-up it judged a start by
+    // its tangent alone, and each root "started" at a point that is not an
+    // equilibrium).
+    assert!(e.detail.contains("could not be corrected onto the curve"), "{}", e.detail);
     let mut d = run.start().unwrap();
     assert_eq!(d.run(), DiagramStatus::Failed);
     assert!(d.branches().is_empty());
-    assert_eq!(d.switch_failures().len(), 2, "{:?}", d.switch_failures());
 }
 
 // ---- Independent checks (M8 step 5): every branch on a known curve ----

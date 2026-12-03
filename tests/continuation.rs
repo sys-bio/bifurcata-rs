@@ -370,3 +370,64 @@ fn step_size_adaptation() {
     assert!(points.iter().all(|p| p.step_size <= max_step + 1e-12), "the step size never exceeded max_step");
     assert_eq!(engine.branch().termination, TerminationReason::MaxPoints, "the branch stopped at its point budget");
 }
+
+// ---- The start is checked (an M8 follow-up) ----
+
+/// du/dt = 1 + u^2 + lambda^2: no equilibrium anywhere.
+struct NoEquilibrium;
+
+impl bifurcata::problem::BifurcationProblem for NoEquilibrium {
+    fn state_dim(&self) -> usize {
+        1
+    }
+    fn parameter_count(&self) -> usize {
+        1
+    }
+    fn residual(&self, u: &[f64], l: &[f64], r: &mut [f64]) {
+        r[0] = 1.0 + u[0] * u[0] + l[0] * l[0];
+    }
+    fn jacobian(&self, u: &[f64], _l: &[f64], j: &mut Matrix) {
+        j.resize_zeroed(1, 1);
+        j[(0, 0)] = 2.0 * u[0];
+    }
+}
+
+#[test]
+fn a_start_that_cannot_be_corrected_is_refused() {
+    // Until the M8 follow-up the correction's outcome was ignored and the
+    // start judged by its tangent alone: this "started" a branch whose one
+    // point is not an equilibrium, which failed at its first step.
+    let options = fold_options();
+    let curve = EquilibriumCurve::new(NoEquilibrium, &[0.0], 0, &options).unwrap();
+    let x0 = curve.pack(&[0.0], 0.0);
+    let mut engine = ContinuationEngine::new(curve, options.clone());
+    let e = engine.initialise(&x0, 1).expect_err("no equilibrium near the start, so no branch");
+    assert!(e.detail.contains("could not be corrected onto the curve"), "{}", e.detail);
+    assert!(engine.branch().points.is_empty(), "nothing is recorded");
+    // A run reports it as no start (the harness's exit 3), not as a branch
+    // of one point that failed (exit 2).
+    let run = bifurcata::run::EquilibriumRun {
+        problem: &NoEquilibrium,
+        model_name: "none".to_owned(),
+        model_source: "test".to_owned(),
+        lambda0: vec![0.0],
+        active: 0,
+        u0: vec![0.0],
+        direction: 0,
+        options,
+    };
+    assert!(run.run().is_err());
+}
+
+#[test]
+fn a_start_near_the_curve_is_still_corrected() {
+    // The safety net still works: λ = u² from u = 1.05 at λ = 1 (5% off),
+    // corrected onto the curve before the first point is recorded.
+    let options = fold_options();
+    let curve = EquilibriumCurve::new(FoldProblem, &[1.0], 0, &options).unwrap();
+    let x0 = curve.pack(&[1.05], 1.0);
+    let mut engine = ContinuationEngine::new(curve, options);
+    engine.initialise(&x0, 1).unwrap();
+    let p = &engine.branch().points[0];
+    close(p.lambda[0] - p.u[0] * p.u[0], 0.0, 1e-9, "the first point is on λ = u²");
+}

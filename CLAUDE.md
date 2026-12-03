@@ -576,15 +576,11 @@ sync never breaks its implementation.
   Exit codes as Delphi's: 0 closed or at the depth asked for, 1 a budget or
   the caller (`--max-seconds` is the harness's clock, checked between
   steps, reported as Delphi's "timeBudget"), no start an error. A branch
-  the diagram cuts short is marked `userAborted`, not left "running". **The
-  engine's `initialise` does not check that its start was corrected onto
-  the curve** (it ignores Newton's outcome and judges the start by its
-  tangent alone; Delphi's design), so a start with no equilibrium near it
-  "starts" a branch of one point that is not an equilibrium, which fails at
-  once; `EquilibriumRun` reports that as a continuation failure (exit 2),
-  and the diagram now drops such a branch (recording why), so a diagram
-  with no start is `Failed`, not "complete". Worth fixing in the engine
-  some day (an M8 follow-up). `diag_pp2`: the tree's shape exactly (6
+  the diagram cuts short is marked `userAborted`, not left "running". The
+  engine's `initialise` did not check that its start was corrected onto
+  the curve, so a diagram with no equilibrium at its start called itself
+  "complete"; fixed in the engine since (see "The start is checked").
+  `diag_pp2`: the tree's shape exactly (6
   branches, every parent and origin kind, origins to 1e-6); branches 0, 1,
   2, 4 point for point (6e-12); **branch 3 differs on purpose**: Delphi's
   fish-only branch continued below its crossing at p1 = 0.6 jumped onto
@@ -638,13 +634,29 @@ sync never breaks its implementation.
   0/0 at fish = 0, and `f64::max` silently drops a NaN, which made trivial
   points "lie on" the fish-only curve.
 
+- **The start is checked** (M8 follow-up 1). `ContinuationEngine::
+  initialise` ignored its correction's outcome and judged a start by its
+  tangent alone (Delphi's design), so a start with no equilibrium near it
+  "started" a branch of one non-solution point that failed at its first
+  step (`EquilibriumRun`: exit 2 instead of 3; the diagram: "complete").
+  Now it refuses a start whose scaled residual after the correction is
+  above sqrt(tol_residual) (the corrector's own looser acceptance), and the
+  correction is scaled by DG's row norms as every later step is (it ran
+  unscaled, so a start on the curve to rounding in a model with rates of
+  1e12 read 4e-4; `corrector_scaling_survives_large_rates` catches that).
+  The strict version (Newton must converge) failed the two cycle-curve
+  baselines' starts unscaled (4e-10 and 8e-6); scaled they pass even
+  strictly, so the looser margin is a guard no test here needs (mutation
+  survives). No baseline moved. The diagram's workaround (dropping a
+  one-point branch that failed at once) is gone with its cause.
+
 ## Next session
 
 **M8 is done, and with it the plan's milestones** (stages 0-6 of the
 specification). No milestone is planned beyond it: the next work is the
-user's choice, among the follow-ups below (the engine's two M8 findings
-first: `initialise` not checking its correction, and branch-jumping at
-shallow crossings), the specification's later items (curves launched from
+user's choice, among the follow-ups below (branch-jumping at shallow
+crossings first; the other M8 finding, `initialise` not checking its
+correction, is fixed), the specification's later items (curves launched from
 the diagram's folds and Hopf points; switching on cycle branches, at a
 period doubling or a branch point of cycles; homoclinic and
 Neimark-Sacker curves from BT and ZH points), or the C API project's needs.
@@ -657,9 +669,8 @@ Small M8 follow-ups, to fit in where convenient:
   the crossing branch's known direction at a located branch point would
   catch it;
 
-- the engine's **`initialise` should fail when its correction does** (it
-  ignores Newton's outcome; see "`DiagramRun`, `diagram` and the two
-  diagram baselines"); would need every start path re-checked.
+- ~~the engine's `initialise` should fail when its correction does~~:
+  done (see "The start is checked");
 
 Small M7 follow-ups, to fit in where convenient:
 
