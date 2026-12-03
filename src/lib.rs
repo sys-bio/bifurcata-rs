@@ -30,6 +30,7 @@ pub mod condensation;
 pub mod continuation;
 pub mod cycle_codim2;
 pub mod derivatives;
+pub mod diagram;
 pub mod equilibrium;
 pub mod linalg;
 pub mod matrix;

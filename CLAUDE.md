@@ -92,6 +92,12 @@ sync never breaks its implementation.
   codimension-2 points (LPPD, LPNS, PDNS, NSNS, R1-R4, R2 on a PD curve,
   CPC, GPD); the LPC and PD normal-form coefficients (`fold_cycle_normal_form`
   b, `period_doubling_normal_form` c, Kuznetsov's conventions).
+- `src/diagram.rs` — the automatic bifurcation diagram (M8): `Diagram`
+  (a queue of tasks, breadth first; `step()` one continuation step at a
+  time, `current_branch()` for drawing as it grows), `DiagramOptions` (count
+  budgets only: the library reads no clock), duplicate detection on the
+  branch points switched at. Engines own their systems as
+  `Rc<dyn DefiningSystem>`.
 - `src/serialise.rs` — `bifurcata/1` JSON (write, load), settings files, CSV,
   the comparator.
 - `src/run.rs` — an equilibrium run as the harness does it (both directions,
@@ -515,6 +521,17 @@ sync never breaks its implementation.
   stale value matters only when one is near zero as the mesh changes).
 - **`--trace` is not implemented.** The baseline tests take their options
   from the baseline's own `run.options`, not from the model's block.
+- **The automatic diagram's core** (M8 step 1). Breadth first, duplicate
+  detection as Delphi's (relative componentwise 1e-4 on the raw unknown
+  vector of each branch point switched at), ids unique across the diagram
+  (the engine's next bifurcation id carried from branch to branch). Budgets
+  are checked BETWEEN branches (Delphi checked at every step, so the last
+  allowed branch was cut off after its first point). A deviation found by
+  a new test: Delphi reported "depth reached" whenever a branch at the
+  depth limit had any branch point, even one already explored, so the
+  transcritical at depth 1 (whose children only rediscover the origin) was
+  "cut short" though closed; ours notes the limit only for a NEW branch
+  point there.
 
 ## Next session
 

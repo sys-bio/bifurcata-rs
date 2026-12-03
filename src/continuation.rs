@@ -225,6 +225,51 @@ impl<T: DefiningSystem + ?Sized> DefiningSystem for &T {
     }
 }
 
+/// A shared system is a system: an automatic diagram's engines share one
+/// equilibrium curve and own their cycle systems across calls (M8). Every
+/// method forwards, overrides included.
+impl<T: DefiningSystem + ?Sized> DefiningSystem for std::rc::Rc<T> {
+    fn system_dim(&self) -> usize {
+        (**self).system_dim()
+    }
+    fn active_parameter_index(&self) -> usize {
+        (**self).active_parameter_index()
+    }
+    fn residual(&self, x: &[f64], g: &mut [f64]) {
+        (**self).residual(x, g)
+    }
+    fn jacobian(&self, x: &[f64], dg: &mut Matrix) {
+        (**self).jacobian(x, dg)
+    }
+    fn test_function_count(&self) -> usize {
+        (**self).test_function_count()
+    }
+    fn test_functions(&self, x: &[f64], tau: &[f64], psi: &mut [f64]) {
+        (**self).test_functions(x, tau, psi)
+    }
+    fn test_function_kind(&self, i: usize) -> BifurcationKind {
+        (**self).test_function_kind(i)
+    }
+    fn process_singularity(&self, i: usize, x: &[f64], tau: &[f64]) -> Result<BifurcationInfo, String> {
+        (**self).process_singularity(i, x, tau)
+    }
+    fn decode(&self, x: &[f64]) -> CurvePoint {
+        (**self).decode(x)
+    }
+    fn point_accepted(&self, x: &[f64]) {
+        (**self).point_accepted(x)
+    }
+    fn adapt(&self, x: &[f64], tau: &[f64]) -> Result<(Vec<f64>, Vec<f64>), String> {
+        (**self).adapt(x, tau)
+    }
+    fn block_shape(&self) -> Option<BlockShape> {
+        (**self).block_shape()
+    }
+    fn branch_point_tangent_rule(&self) -> bool {
+        (**self).branch_point_tangent_rule()
+    }
+}
+
 // ---- The augmented system -----------------------------------------------------------
 
 /// The system the corrector actually solves (§5.1):

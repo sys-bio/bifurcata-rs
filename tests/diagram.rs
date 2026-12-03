@@ -1,0 +1,151 @@
+//! Automatic bifurcation diagrams (specification section 8, Stage 6; M8),
+//! ported check by check from the Delphi `Bifurcata.Tests.Diagram`.
+//!
+//! The transcritical is the right first test because its ENTIRE diagram is
+//! known: du/dt = lambda u - u^2 has exactly two branches of equilibria,
+//! u = 0 and u = lambda, crossing at the origin and nowhere else. A diagram
+//! started on u = 0 must contain FOUR branches (two directions along each)
+//! and then CLOSE: fewer means the switch failed, more means a branch was
+//! traced twice (duplicate detection failed), and not closing means only a
+//! budget stopped it. Duplicate detection is asserted by BREAKING it: with a
+//! zero tolerance the same diagram must grow MORE branches, or a detector
+//! that never fires would pass.
+
+use bifurcata::continuation::ContinuationOptions;
+use bifurcata::diagram::{Diagram, DiagramOptions, DiagramStatus};
+use bifurcata::matrix::Matrix;
+use bifurcata::problem::BifurcationProblem;
+use bifurcata::test_problems::TranscriticalProblem;
+use bifurcata::types::{BifurcationKind, Branch};
+
+/// du/dt = lambda u - u^3: branches u = 0 and lambda = u^2 (Delphi's
+/// `TPitchforkProblem2`). c11 = c22 = 0 at its branch point.
+struct Pitchfork;
+
+impl BifurcationProblem for Pitchfork {
+    fn state_dim(&self) -> usize {
+        1
+    }
+    fn parameter_count(&self) -> usize {
+        1
+    }
+    fn residual(&self, u: &[f64], l: &[f64], r: &mut [f64]) {
+        r[0] = l[0] * u[0] - u[0].powi(3);
+    }
+    fn jacobian(&self, u: &[f64], l: &[f64], j: &mut Matrix) {
+        *j = Matrix::from_row_major(1, 1, &[l[0] - 3.0 * u[0] * u[0]]);
+    }
+}
+
+fn options() -> ContinuationOptions {
+    ContinuationOptions { parameter_min: -1.0, parameter_max: 1.0, max_points: 400, ..ContinuationOptions::default() }
+}
+
+/// A diagram started at u = 0, lambda = -0.5, run to the end.
+fn diagram<'a>(problem: &'a dyn BifurcationProblem, dopts: DiagramOptions) -> Diagram<'a> {
+    let mut d = Diagram::new(problem, &[-0.5], 0, &[0.0], options(), dopts).unwrap();
+    d.run();
+    d
+}
+
+/// The worst |residual of the closed form| over every child branch's points.
+fn worst_on_children(branches: &[Branch], f: impl Fn(f64, f64) -> f64) -> f64 {
+    branches.iter().filter(|b| b.parent_id.is_some()).flat_map(|b| b.points.iter()).map(|p| f(p.u[0], p.lambda[0]).abs()).fold(0.0, f64::max)
+}
+
+#[test]
+fn the_transcritical_whose_whole_tree_is_known() {
+    let d = diagram(&TranscriticalProblem, DiagramOptions::default());
+    assert_eq!(d.status(), DiagramStatus::Complete, "the diagram CLOSES rather than running out of budget ({})", d.detail());
+    let bs = d.branches();
+    assert_eq!(bs.len(), 4, "exactly four branches: two directions along u = 0 and two along u = lambda");
+    assert_eq!(bs.iter().filter(|b| b.parent_id.is_none()).count(), 2, "two are roots");
+    assert_eq!(bs.iter().filter(|b| b.parent_id.is_some()).count(), 2, "and two are children of a branch point");
+    // The children lie ON u = lambda: the whole content of the switch having
+    // worked, checked against the closed form, not against the parent.
+    let worst = worst_on_children(bs, |u, l| u - l);
+    assert!(worst < 1e-8, "every point of both children satisfies u = lambda to {worst:.2e}");
+    assert!(d.duplicates_skipped() > 0, "the branch point at the origin is rediscovered from a child and skipped ({} skipped)", d.duplicates_skipped());
+    assert_eq!(d.deepest_reached(), 1);
+}
+
+#[test]
+fn duplicate_detection_is_load_bearing() {
+    // With the tolerance at zero nothing is ever recognised as visited: the
+    // origin is switched at again from each child, and from their children,
+    // until the depth limit stops it. If this came out at four as well, the
+    // detector would not be what produced four above.
+    let d = diagram(&TranscriticalProblem, DiagramOptions { duplicate_tolerance: 0.0, ..DiagramOptions::default() });
+    assert!(d.branches().len() > 4, "with the tolerance at zero the diagram grows to {} branches instead of 4", d.branches().len());
+    assert_eq!(d.duplicates_skipped(), 0, "and nothing is skipped");
+    assert_eq!(d.status(), DiagramStatus::DepthReached, "and only the depth limit stops it ({})", d.detail());
+}
+
+#[test]
+fn the_pitchfork_where_c11_and_c22_vanish() {
+    let d = diagram(&Pitchfork, DiagramOptions::default());
+    let bs = d.branches();
+    assert!(bs.len() >= 3, "the diagram finds the parabola off the trivial branch ({} branches)", bs.len());
+    let worst = worst_on_children(bs, |u, l| l - u * u);
+    assert!(worst < 1e-8, "every child point satisfies lambda = u^2 to {worst:.2e}");
+    assert_eq!(d.status(), DiagramStatus::Complete, "{}", d.detail());
+}
+
+#[test]
+fn the_tree_links_resolve() {
+    // Branch and bifurcation ids are unique across the diagram, and every
+    // child's parent exists and holds the bifurcation it came from (the
+    // engine numbers bifurcations per engine; the diagram continues the
+    // count from one to the next).
+    let d = diagram(&TranscriticalProblem, DiagramOptions::default());
+    let bs = d.branches();
+    let ids: Vec<usize> = bs.iter().map(|b| b.id).collect();
+    assert_eq!(ids, (0..bs.len()).collect::<Vec<_>>(), "branch ids are 0, 1, 2, ... in the order traced");
+    let mut bif_ids: Vec<usize> = bs.iter().flat_map(|b| b.bifurcations.iter().map(|i| i.id)).collect();
+    let count = bif_ids.len();
+    bif_ids.sort();
+    bif_ids.dedup();
+    assert_eq!(bif_ids.len(), count, "bifurcation ids are unique across the diagram");
+    for b in bs.iter().filter(|b| b.parent_id.is_some()) {
+        let parent = &bs[b.parent_id.unwrap()];
+        let origin = parent.bifurcations.iter().find(|i| Some(i.id) == b.origin_bifurcation_id).expect("the origin bifurcation is on the parent");
+        assert_eq!(origin.kind, BifurcationKind::BranchPoint);
+        assert_eq!(origin.branch_id, parent.id);
+    }
+}
+
+#[test]
+fn stepping_gives_the_same_tree_as_running() {
+    // Interruptibility must not change the result: step by step, looking at
+    // the branch being traced after each step as a front end drawing it
+    // would, the same tree as run().
+    let run = diagram(&TranscriticalProblem, DiagramOptions::default());
+    let problem = TranscriticalProblem;
+    let mut stepped = Diagram::new(&problem, &[-0.5], 0, &[0.0], options(), DiagramOptions::default()).unwrap();
+    let (mut steps, mut seen) = (0, 0);
+    while stepped.step() == DiagramStatus::Running {
+        steps += 1;
+        if let Some(b) = stepped.current_branch() {
+            seen = seen.max(b.points.len());
+        }
+    }
+    assert!(steps > 10 && seen > 1, "it advanced a step at a time ({steps} steps, a branch seen growing to {seen} points)");
+    assert_eq!(stepped.status(), run.status());
+    assert_eq!(stepped.branches().len(), run.branches().len());
+    for (a, b) in stepped.branches().iter().zip(run.branches()) {
+        assert_eq!(a.points.len(), b.points.len());
+        assert_eq!((a.parent_id, a.origin_bifurcation_id), (b.parent_id, b.origin_bifurcation_id));
+        assert!(a.points.iter().zip(&b.points).all(|(p, q)| p.u == q.u && p.lambda == q.lambda), "branch {}: the same points", a.id);
+    }
+}
+
+#[test]
+fn the_depth_limit_is_exact() {
+    // Depth 0 is the roots only, and says it stopped at the limit (there was
+    // a branch point to follow); depth 1 is the transcritical's whole tree.
+    let d = diagram(&TranscriticalProblem, DiagramOptions { max_depth: 0, ..DiagramOptions::default() });
+    assert_eq!(d.branches().len(), 2, "depth 0 gives the root branches only");
+    assert_eq!(d.status(), DiagramStatus::DepthReached, "and reports the depth limit, not a closed diagram ({})", d.detail());
+    let d = diagram(&TranscriticalProblem, DiagramOptions { max_depth: 1, ..DiagramOptions::default() });
+    assert_eq!((d.branches().len(), d.status()), (4, DiagramStatus::Complete), "depth 1 reaches the children, and the diagram closes");
+}

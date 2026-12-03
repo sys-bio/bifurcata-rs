@@ -169,3 +169,25 @@ clock).
    also owns is self-referential if done with references; owned (boxed)
    systems avoid it (decision 3).
 8. **wasm**: no `Instant` in the library (decision 2).
+
+## Progress
+
+One entry per step, written when the step ends: what was done, what it was
+checked against (with the numbers), and what was left open. The detail of
+each finding is in `CLAUDE.md` ("Numerical facts") and the step's commit.
+
+**Step 1** (this commit). `src/diagram.rs`: `Diagram` with a breadth-first
+queue of tasks, `step()` one continuation step at a time, `run()`,
+`branches()`, `current_branch()`; `DiagramOptions` (depth, branch and point
+budgets, duplicate tolerance, switch step); duplicate detection on the
+branch points switched at; branch and bifurcation ids unique across the
+diagram. Engines own their systems through a new `Rc<T>` forwarding of
+`DefiningSystem` (decision 3). Tests (`tests/diagram.rs`): Delphi's
+transcritical (4 branches, children on u = lambda to 1e-8, closed, the
+origin's rediscovery skipped), duplicate detection by breaking it (tolerance
+0: more branches, only the depth limit stops it), the pitchfork (children on
+lambda = u^2 to 1e-8); and new ones: the tree's links resolve, stepping
+gives the same tree as running, the depth limit is exact. One deviation
+from Delphi, found by the depth test: a branch point already explored at
+the depth limit no longer makes a closed diagram report "depth reached". 9
+mutations, all caught. Open: budgets (step 2), cycles (step 3).
