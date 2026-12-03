@@ -17,6 +17,24 @@
 //! deliberately loose: the question is "have I been here") of one already
 //! switched at is skipped.
 //!
+//! **Curves reached twice.** Point detection cannot see one curve reached
+//! from two DIFFERENT branch points: with two decoupled transcriticals
+//! (u' = (lambda - a) u - u^2, v' likewise with b) the curve u = lambda - a,
+//! v = lambda - b crosses each child at its own branch point, both are
+//! switched at before either grandchild is traced, and Delphi's diagram
+//! traces that curve twice. So a branch about to start from a branch point
+//! B is skipped if a branch already traced has LOCATED B too, arriving along
+//! the curve this branch would trace: its tangent at B closer to this
+//! branch's way off B than to the parent's tangent there (two curves cross
+//! at a simple branch point; the parent is one, so a trace through B that
+//! is not along the parent is along the other). Located tangents are exact,
+//! so this holds on curved branches at any step size and at any crossing
+//! angle; a geometric test against the traced points (tried first) failed
+//! on both, chords sagging past any tolerance that does not also swallow a
+//! shallow crossing. A trace that passed B without locating it costs a
+//! second trace, as in Delphi. A deviation from Delphi, found by an
+//! independent check (`tests/diagram.rs`); PP2's diagram is unchanged by it.
+//!
 //! **Cycles, opt-in** (`follow_cycles`): the branch of periodic orbits from
 //! every Hopf point on an equilibrium branch, started AT the Hopf point
 //! (M6's `start_cycle_branch_at_hopf`, one branch, no direction probe; Delphi
@@ -74,6 +92,10 @@ pub struct DiagramOptions {
     /// The step off a branch point along the other branch; 0 uses the
     /// continuation's `initial_step`.
     pub switch_step: f64,
+    /// Skip a branch whose start lies on a curve already traced, reached
+    /// from another branch point (see "Curves reached twice"). Not Delphi's;
+    /// off traces such a curve once per route, as Delphi did.
+    pub skip_retraced: bool,
     /// Grow the branch of periodic orbits from every Hopf point.
     pub follow_cycles: bool,
     /// Cycle branches (counted when queued, so a branch with several Hopf
@@ -101,6 +123,7 @@ impl Default for DiagramOptions {
             max_total_points: Some(20000),
             duplicate_tolerance: 1e-4,
             switch_step: 0.0,
+            skip_retraced: true,
             follow_cycles: false,
             max_cycle_branches: Some(4),
             max_cycle_points: Some(4000),
@@ -168,10 +191,32 @@ struct Task<'a> {
     /// A cycle branch's initial tangent (it starts AT its Hopf point, in the
     /// direction the predicted circle gives); `None` for an equilibrium.
     tangent: Option<Vec<f64>>,
+    /// An equilibrium branch from a branch point: where it left from, for
+    /// recognising a curve already traced.
+    heading: Option<Heading>,
     parent: Option<usize>,
     origin: Option<usize>,
     depth: usize,
     system: Rc<dyn DefiningSystem + 'a>,
+}
+
+/// How a branch left its branch point: the point B (raw), the unit
+/// direction from B to its start, and the parent's unit tangent at B.
+#[derive(Clone)]
+struct Heading {
+    at: Vec<f64>,
+    along: Vec<f64>,
+    parent: Vec<f64>,
+}
+
+/// `v / |v|`, or `None` for a zero vector.
+fn unit(v: Vec<f64>) -> Option<Vec<f64>> {
+    let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    (norm > 0.0).then(|| v.into_iter().map(|x| x / norm).collect())
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 /// The branch being traced.
@@ -211,6 +256,7 @@ pub struct Diagram<'a> {
     /// A cycle budget left a Hopf point unfollowed or cut a cycle branch.
     cycle_cut: bool,
     duplicates_skipped: usize,
+    retraced_skipped: usize,
     status: DiagramStatus,
     detail: String,
 }
@@ -233,7 +279,7 @@ impl<'a> Diagram<'a> {
         // Both directions from the start: a branch with folds has features on
         // both sides of wherever the run begins.
         for direction in [1, -1] {
-            queue.push_back(Task { x0: x0.clone(), direction, tangent: None, parent: None, origin: None, depth: 0, system: system.clone() });
+            queue.push_back(Task { x0: x0.clone(), direction, tangent: None, heading: None, parent: None, origin: None, depth: 0, system: system.clone() });
         }
         Ok(Self {
             problem,
@@ -258,6 +304,7 @@ impl<'a> Diagram<'a> {
             point_cut: false,
             cycle_cut: false,
             duplicates_skipped: 0,
+            retraced_skipped: 0,
             status: DiagramStatus::Running,
             detail: String::new(),
         })
@@ -371,6 +418,12 @@ impl<'a> Diagram<'a> {
         self.duplicates_skipped
     }
 
+    /// Branches not started because their start lay on a curve already
+    /// traced (reached from another branch point).
+    pub fn retraced_skipped(&self) -> usize {
+        self.retraced_skipped
+    }
+
     pub fn switch_failures(&self) -> &[String] {
         &self.switch_failures
     }
@@ -416,6 +469,13 @@ impl<'a> Diagram<'a> {
             let Some(i) = self.queue.iter().position(|t| open || t.tangent.is_some()) else { break };
             let task = self.queue.remove(i).unwrap();
             let cycle = task.tangent.is_some();
+            if let Some(heading) = &task.heading
+                && self.dopts.skip_retraced
+                && self.already_traced(heading, task.origin)
+            {
+                self.retraced_skipped += 1;
+                continue;
+            }
             if cycle
                 && let Some(max) = self.dopts.max_cycle_points
                 && self.cycle_points >= max
@@ -555,7 +615,7 @@ impl<'a> Diagram<'a> {
                 match start_cycle_branch_at_hopf(self.problem, &info.point, active, self.dopts.cycle_intervals, self.dopts.cycle_coll_points) {
                     Ok((curve, x0, tau)) => {
                         let cycles: Rc<dyn DefiningSystem + 'a> = Rc::new(curve);
-                        self.queue.push_back(Task { x0, direction: 1, tangent: Some(tau), parent: Some(branch.id), origin: Some(info.id), depth: depth + 1, system: cycles });
+                        self.queue.push_back(Task { x0, direction: 1, tangent: Some(tau), heading: None, parent: Some(branch.id), origin: Some(info.id), depth: depth + 1, system: cycles });
                         self.cycles_queued += 1;
                     }
                     Err(e) => self.cycle_failures.push(format!("the Hopf point on branch {} at {:.10}: {e}", branch.id, info.point.lambda[active])),
@@ -569,10 +629,42 @@ impl<'a> Diagram<'a> {
                     continue;
                 }
             };
+            let heading = match (unit(start.iter().zip(&info.point.raw_x).map(|(a, b)| a - b).collect()), unit(info.point.tangent.clone())) {
+                (Some(along), Some(parent)) => Some(Heading { at: info.point.raw_x.clone(), along, parent }),
+                _ => None,
+            };
             for direction in [1, -1] {
-                self.queue.push_back(Task { x0: start.clone(), direction, tangent: None, parent: Some(branch.id), origin: Some(info.id), depth: depth + 1, system: system.clone() });
+                self.queue.push_back(Task {
+                    x0: start.clone(),
+                    direction,
+                    tangent: None,
+                    heading: heading.clone(),
+                    parent: Some(branch.id),
+                    origin: Some(info.id),
+                    depth: depth + 1,
+                    system: system.clone(),
+                });
             }
         }
+    }
+
+    /// Whether a traced equilibrium branch has located the branch point a
+    /// branch is about to leave, arriving along the curve that branch would
+    /// trace: a branch point there (within a tenth of the switch step) whose
+    /// tangent is closer to `heading.along` than to the parent's tangent.
+    /// Not its sibling (the other direction from the same branch point,
+    /// `origin`), which passes back through B along that same curve.
+    fn already_traced(&self, heading: &Heading, origin: Option<usize>) -> bool {
+        let step = if self.dopts.switch_step > 0.0 { self.dopts.switch_step } else { self.options.initial_step };
+        let near = 0.1 * step;
+        self.branches
+            .iter()
+            .filter(|b| !self.cycle_ids.contains(&b.id) && b.origin_bifurcation_id != origin)
+            .flat_map(|b| b.bifurcations.iter())
+            .filter(|i| i.kind == BifurcationKind::BranchPoint && i.point.raw_x.len() == heading.at.len())
+            .filter(|i| i.point.raw_x.iter().zip(&heading.at).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt() <= near)
+            .filter_map(|i| unit(i.point.tangent.clone()))
+            .any(|t| dot(&t, &heading.along).abs() > dot(&t, &heading.parent).abs())
     }
 
     /// Componentwise and RELATIVE: the state and the parameter are in

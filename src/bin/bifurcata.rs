@@ -14,7 +14,7 @@
 //!               [--seed-at v] [--seed-settle t] [--seed-search t] [--seed-step h]
 //! bifurcata diagram <model | file.ant> [--param P] [--range lo:hi] [...the run options...]
 //!               [--depth n] [--max-branches n|none] [--max-total-points n|none]
-//!               [--max-seconds s] [--dup-tol x] [--cycles [--intervals n] [--coll-points m]]
+//!               [--max-seconds s] [--dup-tol x] [--retrace] [--cycles [--intervals n] [--coll-points m]]
 //! bifurcata compare <out.json> <baseline.json> [--tol 1e-6] [--locations-only]
 //! bifurcata models
 //! ```
@@ -44,7 +44,7 @@ fn usage() -> ExitCode {
          bifurcata cycles <model> [--param P] [--range lo:hi] [...the run options...] [--intervals n] [--coll-points m]\n                 \
          [--seed hopf|trajectory[:x,y,...]] [--seed-at v] [--seed-settle t] [--seed-search t] [--seed-step h]\n  \
          bifurcata diagram <model> [--param P] [--range lo:hi] [...the run options...] [--depth n] [--max-branches n|none]\n                  \
-         [--max-total-points n|none] [--max-seconds s] [--dup-tol x] [--cycles [--intervals n] [--coll-points m]]\n  \
+         [--max-total-points n|none] [--max-seconds s] [--dup-tol x] [--retrace] [--cycles [--intervals n] [--coll-points m]]\n  \
          bifurcata compare <out.json> <baseline.json> [--tol 1e-6] [--locations-only]\n  bifurcata models"
     );
     ExitCode::from(EXIT_USAGE as u8)
@@ -265,7 +265,7 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
         if args[i].starts_with("--seed") {
             a.seed_options = true;
         }
-        if ["--depth", "--max-branches", "--max-total-points", "--max-seconds", "--dup-tol", "--cycles"].contains(&args[i].as_str()) {
+        if ["--depth", "--max-branches", "--max-total-points", "--max-seconds", "--dup-tol", "--retrace", "--cycles"].contains(&args[i].as_str()) {
             a.diagram_options = true;
         }
         // A count budget: a number, or "none" (a negative number too, as
@@ -339,6 +339,9 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
             "--max-seconds" => a.max_seconds = number(value(&mut i, "--max-seconds")?, "--max-seconds")?,
             "--dup-tol" => a.dopts.duplicate_tolerance = number(value(&mut i, "--dup-tol")?, "--dup-tol")?,
             "--cycles" => a.dopts.follow_cycles = true,
+            // Delphi's diagram: a curve reached from two branch points is
+            // traced once per route.
+            "--retrace" => a.dopts.skip_retraced = false,
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
             s if a.model.is_empty() => a.model = s.to_owned(),
             s => return Err(format!("unexpected argument {s}")),
@@ -457,7 +460,7 @@ fn parameter_index(problem: &dyn BifurcationProblem, name: &str) -> Option<usize
 /// The diagram options belong to `diagram` only.
 fn refuse_diagram_options(a: &RunArgs) -> bool {
     if a.diagram_options {
-        eprintln!("--depth, --max-branches, --max-total-points, --max-seconds, --dup-tol and --cycles belong to `diagram`");
+        eprintln!("--depth, --max-branches, --max-total-points, --max-seconds, --dup-tol, --retrace and --cycles belong to `diagram`");
     }
     a.diagram_options
 }
@@ -761,13 +764,14 @@ fn diagram_command(args: &[String]) -> ExitCode {
     }
     let seconds = clock.elapsed().as_secs_f64();
     let stats = format!(
-        "  {} branches ({} of cycles), {} equilibrium points, {} orbits, deepest {}, {} duplicate(s) skipped, {:.2} s",
+        "  {} branches ({} of cycles), {} equilibrium points, {} orbits, deepest {}, {} duplicate(s) and {} retraced curve(s) skipped, {:.2} s",
         diagram.branches().len(),
         diagram.cycle_branch_ids().len(),
         diagram.total_points(),
         diagram.cycle_points(),
         diagram.deepest_reached(),
         diagram.duplicates_skipped(),
+        diagram.retraced_skipped(),
         seconds
     );
     let mut result = match run.finish(diagram) {

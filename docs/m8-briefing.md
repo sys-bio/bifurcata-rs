@@ -235,7 +235,7 @@ to 1e-8, and the depth limit outranking a cycle budget. 17 tests in all.
 deduplication, as Delphi's; cycle branches not harvested), recorded in
 CLAUDE.md. Open: `DiagramRun`, the harness and the baselines (step 4).
 
-**Step 4** (this commit). `DiagramRun` in `run.rs` (`run`, `run_until`
+**Step 4** (commit 1c8c591). `DiagramRun` in `run.rs` (`run`, `run_until`
 with the caller's stop, `start`/`finish` around the caller's own
 stepping) returning a `RunResult` like the other runs; the harness's
 `diagram` command (`--depth`, `--max-branches n|none`,
@@ -262,3 +262,30 @@ budgets, diagram options refused by the other commands and vice versa). 9
 mutations, all caught. Open: step 5's independent checks (PP2's closed
 forms on every branch, which this step's baseline test already does for
 branches 3 and 5) and step 6's docs.
+
+**Step 5** (this commit). Independent checks, which found a gap Delphi
+has. (1) PP2's whole diagram, hand-coded (no Antimony), on its closed
+forms derived in the test: each branch on one of the three curves to
+1e-8, each curve traced both ways once, every bifurcation at its
+closed-form place to 5e-8 (both BPs from both sides, NS0 0.4, the fold,
+the Hopf with omega to 1e-7, the fish-only curve's neutral saddles by a
+vanishing trace), the cycle branch's first period 2 pi / omega to 1e-6.
+(2) Richer trees: two decoupled transcriticals (four curves, three
+levels) showed one curve reached from two different branch points traced
+twice (10 branches for 8; Delphi's behaviour, invisible to point
+detection). New: `skip_retraced` (default on; harness `--retrace` for
+Delphi's): a branch about to leave branch point B is skipped when a traced
+branch, not its sibling, has located B with its tangent there closer to
+this branch's way off B than to the parent's. A first, geometric version
+(start near a traced chord) failed on the curved variant (a parabola met
+from two branch points, the last curve curved): chord sag at default
+steps; located tangents are exact. Curved model: 8 branches for Delphi's
+14; still 8 with copies of a branch point located only to 1e-4. A shallow
+crossing (16.7 degrees) is not taken for the same curve, and showed that
+the ENGINE jumps branches at crossings below its 30-degree step
+acceptance (recorded; the test uses 10 degrees). 24 tests in
+`tests/diagram.rs`; mutations: 9 on the final check, 6 caught after the
+coarse-location test was added; the sibling exclusion, the kind filter
+and the cycle filter are guards no model reaches, and a looser match
+radius is not pinned (recorded in CLAUDE.md). PP2's baselines unchanged.
+Open: step 6 (README, the plan's table, CLAUDE.md).

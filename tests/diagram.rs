@@ -75,11 +75,20 @@ fn duplicate_detection_is_load_bearing() {
     // With the tolerance at zero nothing is ever recognised as visited: the
     // origin is switched at again from each child, and from their children,
     // until the depth limit stops it. If this came out at four as well, the
-    // detector would not be what produced four above.
-    let d = diagram(&TranscriticalProblem, DiagramOptions { duplicate_tolerance: 0.0, ..DiagramOptions::default() });
+    // detector would not be what produced four above. The check for curves
+    // already traced (M8 step 5) also stops it (a switch at the rediscovered
+    // origin starts on the trivial branch, traced), so it is off here.
+    let broken = DiagramOptions { duplicate_tolerance: 0.0, skip_retraced: false, ..DiagramOptions::default() };
+    let d = diagram(&TranscriticalProblem, broken);
     assert!(d.branches().len() > 4, "with the tolerance at zero the diagram grows to {} branches instead of 4", d.branches().len());
     assert_eq!(d.duplicates_skipped(), 0, "and nothing is skipped");
     assert_eq!(d.status(), DiagramStatus::DepthReached, "and only the depth limit stops it ({})", d.detail());
+    // Either check alone closes this diagram.
+    let points_only = diagram(&TranscriticalProblem, DiagramOptions { skip_retraced: false, ..DiagramOptions::default() });
+    assert_eq!((points_only.branches().len(), points_only.status()), (4, DiagramStatus::Complete));
+    let curves_only = diagram(&TranscriticalProblem, DiagramOptions { duplicate_tolerance: 0.0, ..DiagramOptions::default() });
+    assert_eq!((curves_only.branches().len(), curves_only.status()), (4, DiagramStatus::Complete), "{}", curves_only.detail());
+    assert!(curves_only.retraced_skipped() > 0 && curves_only.duplicates_skipped() == 0);
 }
 
 #[test]
@@ -213,11 +222,11 @@ fn the_point_budget_is_exact() {
 
 #[test]
 fn no_budget_at_all() {
-    // None is no limit: with duplicate detection broken only the depth stops
+    // None is no limit: with duplicate detection off only the depth stops
     // it, at the same tree as Delphi's generous defaults give.
-    let unbounded = DiagramOptions { duplicate_tolerance: 0.0, max_branches: None, max_total_points: None, ..DiagramOptions::default() };
-    let d = diagram(&TranscriticalProblem, unbounded);
-    let defaults = diagram(&TranscriticalProblem, DiagramOptions { duplicate_tolerance: 0.0, ..DiagramOptions::default() });
+    let broken = DiagramOptions { duplicate_tolerance: 0.0, skip_retraced: false, ..DiagramOptions::default() };
+    let d = diagram(&TranscriticalProblem, DiagramOptions { max_branches: None, max_total_points: None, ..broken.clone() });
+    let defaults = diagram(&TranscriticalProblem, broken);
     assert_eq!(d.status(), DiagramStatus::DepthReached, "{}", d.detail());
     assert_eq!(d.branches().len(), defaults.branches().len());
     assert_eq!(d.deepest_reached(), 3);
@@ -594,4 +603,319 @@ fn a_diagram_that_cannot_start_is_an_error() {
     assert_eq!(d.run(), DiagramStatus::Failed);
     assert!(d.branches().is_empty());
     assert_eq!(d.switch_failures().len(), 2, "{:?}", d.switch_failures());
+}
+
+// ---- Independent checks (M8 step 5): every branch on a known curve ----
+
+/// A curve of equilibria as a residual in (u, lambda) that vanishes on it.
+type Curve<'c> = &'c dyn Fn(&[f64], f64) -> f64;
+
+/// The curves of `point`'s (u, lambda) among `curves`, within `tol`.
+fn on_curves(curves: &[Curve], u: &[f64], l: f64, tol: f64) -> Vec<usize> {
+    (0..curves.len()).filter(|&k| curves[k](u, l).abs() < tol).collect()
+}
+
+/// For each equilibrium branch, the one curve every point lies on (a
+/// branch point lies on two; any point that lies on none fails). A point
+/// within 1e-5 of a branch point located on its branch is exempt: ON a
+/// crossing the residual is a product of the two curves' factors, so a
+/// converged point there can sit 1e-6 off either (PP2's branch 3).
+fn assign_curves(d: &Diagram, curves: &[Curve], tol: f64) -> Vec<usize> {
+    d.branches()
+        .iter()
+        .filter(|b| !d.cycle_branch_ids().contains(&b.id))
+        .map(|b| {
+            let mut common: Vec<usize> = (0..curves.len()).collect();
+            let crossings: Vec<(&[f64], f64)> = b.bifurcations.iter().filter(|i| i.kind == BifurcationKind::BranchPoint).map(|i| (i.point.u.as_slice(), i.point.lambda[0])).collect();
+            for p in &b.points {
+                let gap = |&(u, l): &(&[f64], f64)| u.iter().zip(&p.u).map(|(a, b)| (a - b).abs()).fold((l - p.lambda[0]).abs(), f64::max);
+                if crossings.iter().any(|c| gap(c) < 1e-5) {
+                    continue;
+                }
+                let here = on_curves(curves, &p.u, p.lambda[0], tol);
+                assert!(!here.is_empty(), "branch {}: the point at u = {:?}, lambda = {} lies on no known curve", b.id, p.u, p.lambda[0]);
+                common.retain(|k| here.contains(k));
+            }
+            assert_eq!(common.len(), 1, "branch {}: on one curve throughout, not {common:?}", b.id);
+            common[0]
+        })
+        .collect()
+}
+
+/// u' = (lambda - 0.2) u - u^2, v' = (lambda - 0.6) v - v^2: four curves of
+/// equilibria, (0, 0), (lambda - 0.2, 0), (0, lambda - 0.6) and
+/// (lambda - 0.2, lambda - 0.6), meeting pairwise at branch points at
+/// lambda = 0.2 and 0.6. Three levels deep from (0, 0), and the last curve
+/// is reached from BOTH children (at lambda = 0.6 on one, 0.2 on the
+/// other): point detection cannot see that, so Delphi traced it twice.
+struct TwoTranscriticals;
+
+impl BifurcationProblem for TwoTranscriticals {
+    fn state_dim(&self) -> usize {
+        2
+    }
+    fn parameter_count(&self) -> usize {
+        1
+    }
+    fn residual(&self, u: &[f64], l: &[f64], r: &mut [f64]) {
+        r[0] = (l[0] - 0.2) * u[0] - u[0] * u[0];
+        r[1] = (l[0] - 0.6) * u[1] - u[1] * u[1];
+    }
+    fn jacobian(&self, u: &[f64], l: &[f64], j: &mut Matrix) {
+        *j = Matrix::from_row_major(2, 2, &[l[0] - 0.2 - 2.0 * u[0], 0.0, 0.0, l[0] - 0.6 - 2.0 * u[1]]);
+    }
+}
+
+#[test]
+fn a_curve_reached_from_two_branch_points_is_traced_once() {
+    let o = ContinuationOptions { parameter_min: -1.0, parameter_max: 1.5, max_points: 400, ..ContinuationOptions::default() };
+    let mut d = Diagram::new(&TwoTranscriticals, &[-0.5], 0, &[0.0, 0.0], o, DiagramOptions::default()).unwrap();
+    assert_eq!(d.run(), DiagramStatus::Complete, "{}", d.detail());
+    let (a, b) = (0.2, 0.6);
+    let trivial = |u: &[f64], _: f64| u[0].abs().max(u[1].abs());
+    let first = |u: &[f64], l: f64| (u[0] - (l - a)).abs().max(u[1].abs());
+    let second = |u: &[f64], l: f64| u[0].abs().max((u[1] - (l - b)).abs());
+    let both = |u: &[f64], l: f64| (u[0] - (l - a)).abs().max((u[1] - (l - b)).abs());
+    let curves: [Curve; 4] = [&trivial, &first, &second, &both];
+    let assigned = assign_curves(&d, &curves, 1e-8);
+    for k in 0..4 {
+        assert_eq!(assigned.iter().filter(|&&c| c == k).count(), 2, "curve {k} traced both ways, once: {assigned:?}");
+    }
+    assert_eq!(d.branches().len(), 8);
+    assert_eq!(d.retraced_skipped(), 2, "the second route onto (lambda - a, lambda - b), both directions, not taken");
+    assert_eq!(d.deepest_reached(), 2);
+    // Without the curve check (Delphi's diagram) the last curve is traced
+    // once per route: 10 branches, two of them repeats.
+    let o = ContinuationOptions { parameter_min: -1.0, parameter_max: 1.5, max_points: 400, ..ContinuationOptions::default() };
+    let mut delphi = Diagram::new(&TwoTranscriticals, &[-0.5], 0, &[0.0, 0.0], o, DiagramOptions { skip_retraced: false, ..DiagramOptions::default() }).unwrap();
+    assert_eq!(delphi.run(), DiagramStatus::Complete);
+    assert_eq!((delphi.branches().len(), delphi.retraced_skipped()), (10, 0));
+    // Every branch point at a closed-form place: lambda = a or b.
+    for br in d.branches() {
+        for i in br.bifurcations.iter().filter(|i| i.kind == BifurcationKind::BranchPoint) {
+            let l = i.point.lambda[0];
+            assert!((l - a).abs().min((l - b).abs()) < 1e-7, "branch {}: a branch point at {l}", br.id);
+        }
+    }
+}
+
+/// PP2 (AUTO's demo, `tests/pp2.rs`), hand-coded here so the check needs no
+/// Antimony adapter: fish' = p2 f (1 - f) - f s - p1 (1 - exp(-p3 f)),
+/// sharks' = -s + p4 f s, p = (p1, 3, 5, 3).
+struct Pp2;
+
+const P2: f64 = 3.0;
+const P3: f64 = 5.0;
+const P4: f64 = 3.0;
+
+impl BifurcationProblem for Pp2 {
+    fn state_dim(&self) -> usize {
+        2
+    }
+    fn parameter_count(&self) -> usize {
+        1
+    }
+    fn residual(&self, u: &[f64], l: &[f64], r: &mut [f64]) {
+        let (f, s, p1) = (u[0], u[1], l[0]);
+        r[0] = P2 * f * (1.0 - f) - f * s - p1 * (1.0 - (-P3 * f).exp());
+        r[1] = -s + P4 * f * s;
+    }
+    fn jacobian(&self, u: &[f64], l: &[f64], j: &mut Matrix) {
+        let (f, s, p1) = (u[0], u[1], l[0]);
+        *j = Matrix::from_row_major(2, 2, &[P2 * (1.0 - 2.0 * f) - s - p1 * P3 * (-P3 * f).exp(), -f, P4 * s, -1.0 + P4 * f]);
+    }
+}
+
+/// p1 on the fish-only curve (sharks = 0) at fish f; its limit p2/p3 at
+/// f = 0 (where the formula is 0/0, and a NaN would vanish silently into
+/// `f64::max`).
+fn fish_only_p1(f: f64) -> f64 {
+    if f == 0.0 { P2 / P3 } else { -P2 * f * (1.0 - f) / (-P3 * f).exp_m1() }
+}
+
+/// Sharks on the coexistence curve (fish = 1/p4) at p1.
+fn coexistence_sharks(p1: f64) -> f64 {
+    let f = 1.0 / P4;
+    P2 * (1.0 - f) + p1 * (-P3 * f).exp_m1() / f
+}
+
+#[test]
+fn pp2_every_branch_and_bifurcation_on_its_closed_form() {
+    // The closed forms, derived here rather than copied:
+    // - trivial: fish = sharks = 0; BP where p2 = p1 p3 (0.6), the neutral
+    //   saddle where the trace p2 - p1 p3 - 1 vanishes (0.4);
+    // - fish-only: sharks = 0, p1 = fish_only_p1(f); its BP with the
+    //   coexistence branch at f = 1/p4; its fold at the maximum of p1(f);
+    // - coexistence: fish = 1/p4 (so J22 = 0), sharks from the fish
+    //   equation; Hopf where J11 = p2 (1 - 2 f) - s - p1 p3 e^(-p3 f)
+    //   vanishes, which is linear in p1; omega^2 = det = f p4 s = s.
+    let e = (-P3 / P4).exp();
+    let bp_cross = P2 / P3;
+    let ns = (P2 - 1.0) / P3;
+    let bp_coexist = fish_only_p1(1.0 / P4);
+    let (mut lo, mut hi) = (0.3, 0.6);
+    let slope = |f: f64| fish_only_p1(f + 1e-6) - fish_only_p1(f - 1e-6);
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        if slope(mid) > 0.0 { lo = mid } else { hi = mid }
+    }
+    let fold = fish_only_p1(0.5 * (lo + hi));
+    // J11 = p2 (1 - 2/3) - s - p1 p3 e with s = p2 (2/3) - 3 p1 (1 - e):
+    // 1 - 2 + 3 p1 (1 - e) - 5 p1 e = 0 (p2 = 3, p3 = 5).
+    let hopf = 1.0 / (3.0 * (1.0 - e) - P3 * e);
+    let omega = coexistence_sharks(hopf).sqrt();
+    assert!((bp_coexist - 0.821904345374).abs() < 1e-11 && (fold - 0.832929322234).abs() < 1e-9 && (hopf - 0.671593847479).abs() < 1e-11);
+    assert!((omega - 0.604782221942).abs() < 1e-11, "and they agree with tests/pp2.rs's constants");
+
+    static PROBLEM: Pp2 = Pp2;
+    let o = ContinuationOptions { parameter_min: 0.0, parameter_max: 1.0, initial_step: 0.01, max_step: 0.02, max_points: 600, ..ContinuationOptions::default() };
+    let mut d = Diagram::new(&PROBLEM, &[0.0], 0, &[0.0, 0.0], o, DiagramOptions { follow_cycles: true, ..DiagramOptions::default() }).unwrap();
+    assert_eq!(d.run(), DiagramStatus::Complete, "{}", d.detail());
+
+    let trivial = |u: &[f64], _: f64| u[0].abs().max(u[1].abs());
+    // Off the crossing with the trivial branch (fish ~ 0) the fish-only
+    // residual in p1 is well conditioned; on it a point is on both curves.
+    let fish_only = |u: &[f64], l: f64| {
+        if u[0].abs() < 1e-5 && (l - bp_cross).abs() < 1e-5 { u[1].abs() } else { u[1].abs().max((l - fish_only_p1(u[0])).abs()) }
+    };
+    let coexistence = |u: &[f64], l: f64| (u[0] - 1.0 / P4).abs().max((u[1] - coexistence_sharks(l)).abs());
+    let curves: [Curve; 3] = [&trivial, &fish_only, &coexistence];
+    let assigned = assign_curves(&d, &curves, 1e-8);
+    for k in 0..3 {
+        assert_eq!(assigned.iter().filter(|&&c| c == k).count(), 2, "curve {k} traced both ways, once: {assigned:?}");
+    }
+
+    // Every bifurcation found, at its closed-form place and on its curve.
+    let mut seen = Vec::new();
+    for br in d.branches().iter().filter(|b| !d.cycle_branch_ids().contains(&b.id)) {
+        let curve = assigned[br.id];
+        for i in &br.bifurcations {
+            let l = i.point.lambda[0];
+            let expected = match (curve, i.kind) {
+                (0, BifurcationKind::BranchPoint) | (1, BifurcationKind::BranchPoint) if (l - bp_cross).abs() < 1e-3 => bp_cross,
+                (1, BifurcationKind::BranchPoint) | (2, BifurcationKind::BranchPoint) => bp_coexist,
+                (0, BifurcationKind::NeutralSaddle) => ns,
+                (1, BifurcationKind::Fold) => fold,
+                (1, BifurcationKind::NeutralSaddle) => {
+                    // The trace of the Jacobian vanishes there (sharks = 0:
+                    // J11 + J22 = p2 (1 - 2 f) - p1 p3 e^(-p3 f) - 1 + p4 f).
+                    let f = i.point.u[0];
+                    let trace = P2 * (1.0 - 2.0 * f) - l * P3 * (-P3 * f).exp() - 1.0 + P4 * f;
+                    assert!(trace.abs() < 1e-6, "branch {}: a neutral saddle at {l} where the trace is {trace:.2e}", br.id);
+                    l
+                }
+                (2, BifurcationKind::Hopf) => {
+                    let w = i.normal_form.get_or("omega", 0.0);
+                    assert!((w - omega).abs() < 1e-7, "omega at the Hopf point {w} against {omega}");
+                    hopf
+                }
+                other => panic!("branch {}: an unexpected {:?} at {l} on curve {}", br.id, other.1, other.0),
+            };
+            assert!((l - expected).abs() < 5e-8, "branch {}: {} at {l:.12}, the closed form {expected:.12}", br.id, i.kind.abbreviation());
+            seen.push((curve, i.kind.abbreviation()));
+        }
+    }
+    for want in [(0, "BP"), (0, "NS0"), (1, "BP"), (1, "LP"), (1, "NS0"), (2, "BP"), (2, "H")] {
+        assert!(seen.iter().any(|&(c, k)| (c, k) == want), "{want:?} found: {seen:?}");
+    }
+
+    // The cycle branch from the Hopf point starts at period 2 pi / omega.
+    let ids = d.cycle_branch_ids();
+    assert_eq!(ids.len(), 1);
+    let cyc = &d.branches()[ids[0]];
+    assert_eq!(assigned[cyc.parent_id.unwrap()], 2, "it hangs off the coexistence branch");
+    let t0 = cyc.points[0].period;
+    assert!((t0 - 2.0 * std::f64::consts::PI / omega).abs() < 1e-6, "the first orbit's period {t0} against 2 pi / omega");
+}
+
+/// As `TwoTranscriticals`, but v' = (lambda^2 - 0.36) v - v^2: the curve
+/// v = lambda^2 - 0.36 is a parabola, met from the trivial branch at BOTH
+/// lambda = -0.6 and 0.6 (a curve reached twice one level down already), and
+/// the last curve (lambda - 0.2, lambda^2 - 0.36) is curved and reached
+/// three ways. On curved branches the chords of a branch sag below it, which
+/// defeated a first, geometric version of the check.
+struct CurvedTranscriticals;
+
+impl BifurcationProblem for CurvedTranscriticals {
+    fn state_dim(&self) -> usize {
+        2
+    }
+    fn parameter_count(&self) -> usize {
+        1
+    }
+    fn residual(&self, u: &[f64], l: &[f64], r: &mut [f64]) {
+        r[0] = (l[0] - 0.2) * u[0] - u[0] * u[0];
+        r[1] = (l[0] * l[0] - 0.36) * u[1] - u[1] * u[1];
+    }
+    fn jacobian(&self, u: &[f64], l: &[f64], j: &mut Matrix) {
+        *j = Matrix::from_row_major(2, 2, &[l[0] - 0.2 - 2.0 * u[0], 0.0, 0.0, l[0] * l[0] - 0.36 - 2.0 * u[1]]);
+    }
+}
+
+#[test]
+fn curved_curves_reached_several_ways_are_traced_once() {
+    let o = ContinuationOptions { parameter_min: -1.0, parameter_max: 1.5, max_points: 400, ..ContinuationOptions::default() };
+    let mut d = Diagram::new(&CurvedTranscriticals, &[-0.5], 0, &[0.0, 0.0], o.clone(), DiagramOptions::default()).unwrap();
+    assert_eq!(d.run(), DiagramStatus::Complete, "{}", d.detail());
+    let trivial = |u: &[f64], _: f64| u[0].abs().max(u[1].abs());
+    let first = |u: &[f64], l: f64| (u[0] - (l - 0.2)).abs().max(u[1].abs());
+    let parabola = |u: &[f64], l: f64| u[0].abs().max((u[1] - (l * l - 0.36)).abs());
+    let both = |u: &[f64], l: f64| (u[0] - (l - 0.2)).abs().max((u[1] - (l * l - 0.36)).abs());
+    let curves: [Curve; 4] = [&trivial, &first, &parabola, &both];
+    let assigned = assign_curves(&d, &curves, 1e-8);
+    for k in 0..4 {
+        assert_eq!(assigned.iter().filter(|&&c| c == k).count(), 2, "curve {k} traced both ways, once: {assigned:?}");
+    }
+    assert!(d.retraced_skipped() > 0);
+    // Copies of a branch point located from different branches agree only
+    // to the location's accuracy (PP2's at 0.6: 2e-6 apart); here they agree
+    // to 1e-10, so the match is loosened on purpose (bisection to 1e-4) and
+    // must still hold.
+    let coarse = ContinuationOptions { bisection_tolerance: 1e-4, ..o.clone() };
+    let mut d = Diagram::new(&CurvedTranscriticals, &[-0.5], 0, &[0.0, 0.0], coarse, DiagramOptions::default()).unwrap();
+    d.run();
+    let spread = d.branches().iter().flat_map(|b| b.bifurcations.iter()).filter(|i| i.kind == BifurcationKind::BranchPoint && (i.point.lambda[0] - 0.2).abs() < 0.01).map(|i| (i.point.lambda[0] - 0.2).abs()).fold(0.0, f64::max);
+    assert!(spread > 1e-7, "the branch point at 0.2 located no better than {spread:.1e}");
+    assert_eq!(d.branches().len(), 8, "and each curve still traced once ({} branches)", d.branches().len());
+    // Delphi's diagram traces the parabola and the last curve once per route.
+    let mut delphi = Diagram::new(&CurvedTranscriticals, &[-0.5], 0, &[0.0, 0.0], o, DiagramOptions { skip_retraced: false, ..DiagramOptions::default() }).unwrap();
+    delphi.run();
+    assert!(delphi.branches().len() > 10, "{} branches without the check", delphi.branches().len());
+}
+
+/// u' = u (0.3 lambda - u): u = 0 and u = 0.3 lambda cross at 16.7 degrees.
+/// A shallow crossing must not be taken for the same curve: the child leaves
+/// the origin heading only 16.7 degrees off the trivial branch. (With the
+/// engine's default 30-degree step acceptance, the child continued down
+/// through the origin JUMPS onto the trivial branch: two branches crossing
+/// at less than `max_tangent_angle_deg` cannot be told apart by the engine.
+/// The test uses 10 degrees, to test the diagram, not that.)
+struct ShallowCrossing;
+
+impl BifurcationProblem for ShallowCrossing {
+    fn state_dim(&self) -> usize {
+        1
+    }
+    fn parameter_count(&self) -> usize {
+        1
+    }
+    fn residual(&self, u: &[f64], l: &[f64], r: &mut [f64]) {
+        r[0] = u[0] * (0.3 * l[0] - u[0]);
+    }
+    fn jacobian(&self, u: &[f64], l: &[f64], j: &mut Matrix) {
+        *j = Matrix::from_row_major(1, 1, &[0.3 * l[0] - 2.0 * u[0]]);
+    }
+}
+
+#[test]
+fn a_shallow_crossing_is_not_the_same_curve() {
+    let o = ContinuationOptions { parameter_min: -1.0, parameter_max: 1.5, max_points: 400, max_tangent_angle_deg: 10.0, ..ContinuationOptions::default() };
+    let mut d = Diagram::new(&ShallowCrossing, &[-0.5], 0, &[0.0], o, DiagramOptions::default()).unwrap();
+    assert_eq!(d.run(), DiagramStatus::Complete, "{}", d.detail());
+    let trivial = |u: &[f64], _: f64| u[0].abs();
+    let line = |u: &[f64], l: f64| (u[0] - 0.3 * l).abs();
+    let curves: [Curve; 2] = [&trivial, &line];
+    let assigned = assign_curves(&d, &curves, 1e-8);
+    assert_eq!(assigned, [0, 0, 1, 1], "both curves, both ways");
+    assert_eq!(d.retraced_skipped(), 0);
 }

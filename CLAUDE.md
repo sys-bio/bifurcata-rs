@@ -598,6 +598,44 @@ sync never breaks its implementation.
   its bifurcations by location, its points on fish = 1/p4 to 1e-8.
   `diagc_pp2`: plus the cycle branch, 197 of Delphi's points within 1.3e-6
   of ours as a curve in (p1, period).
+- **Curves reached twice** (M8 step 5, found by the independent checks).
+  Point duplicate detection cannot see ONE curve reached from two
+  DIFFERENT branch points (two decoupled transcriticals: the curve (lambda
+  - a, lambda - b) crosses each child at its own branch point; a parabola
+  v = lambda^2 - b is met from the trivial branch at both +-sqrt(b)), so
+  Delphi's diagram traces such a curve once per route (10 branches for 8,
+  14 for 8 on the curved model). Now a branch about to leave branch point
+  B is skipped if a traced branch (not its sibling) has LOCATED B, with
+  its tangent there closer to this branch's way off B than to the
+  parent's tangent (`skip_retraced`, default on; the harness's `--retrace`
+  turns it off, Delphi's behaviour). A first, geometric version (the start
+  within a tenth of the switch step of a traced chord, within 25 degrees)
+  failed on a curved branch at default steps: chords sag past any
+  tolerance that does not also swallow a shallow crossing. Located
+  tangents are exact, so the test holds at any step and crossing angle,
+  independently of the duplicate tolerance; a trace that passed B without
+  locating it just costs a second trace. Either check alone closes the
+  transcritical (`duplicate_detection_is_load_bearing` turns both off).
+  The match radius (0.1 x switch step) is pinned from below by a run with
+  coarse bisection (copies of a branch point 1e-4 apart), not from above;
+  the sibling exclusion, BranchPoint-only and no-cycle-branch filters are
+  guards no test here reaches (in every model the first sibling heads away
+  from B). PP2's diagram is unchanged.
+- **The engine cannot tell apart branches crossing at less than
+  `max_tangent_angle_deg`** (30 by default): u = 0 and u = 0.3 lambda cross
+  at 16.7 degrees, and the child continued back through the crossing jumps
+  onto u = 0, accepted as a step. Found by the shallow-crossing test (which
+  uses 10 degrees). Not the diagram's; worth knowing.
+- **PP2's whole diagram on its closed forms** (M8 step 5, hand-coded, no
+  Antimony): every branch on one of its three curves to 1e-8 (points ON a
+  crossing exempt, as above); every bifurcation at its closed-form place to
+  5e-8 (BP 0.6 and (2/3)/(1 - e) = 0.8219043454 both ways, NS0 0.4, the fold at
+  the maximum of p1 on the fish-only curve, the Hopf 1/(3(1 - e) - 5e) with
+  e = exp(-5/3), omega^2 = sharks there to 1e-7; the fish-only curve's two
+  neutral saddles by a vanishing trace); the cycle branch's first period
+  2 pi / omega to 1e-6. A NaN trap on the way: the fish-only closed form is
+  0/0 at fish = 0, and `f64::max` silently drops a NaN, which made trivial
+  points "lie on" the fish-only curve.
 
 ## Next session
 
@@ -611,6 +649,11 @@ and an order of work. websim (M5) was a prototype: the focus is the
 library.
 
 Small M8 follow-ups, to fit in where convenient:
+
+- branch-jumping at **shallow crossings** (below `max_tangent_angle_deg`;
+  see "The engine cannot tell apart branches crossing"): a check against
+  the crossing branch's known direction at a located branch point would
+  catch it;
 
 - the engine's **`initialise` should fail when its correction does** (it
   ignores Newton's outcome; see "`DiagramRun`, `diagram` and the two
