@@ -209,7 +209,7 @@ all): Delphi's suite 4 (its depth half was already in step 1). 10
 mutations, all caught. Open: cycles (step 3); the harness's
 `--max-seconds` (step 4).
 
-**Step 3** (this commit). Cycle branches from Hopf points, opt-in
+**Step 3** (commit a06c494). Cycle branches from Hopf points, opt-in
 (`follow_cycles`), as leaves on their own budgets: `max_cycle_branches`
 (counted when queued), `max_cycle_points` (exact), and per branch
 `cycle_max_points_per_branch`, `cycle_max_step`, the mesh (Delphi's
@@ -234,3 +234,31 @@ to 1e-8, and the depth limit outranking a cycle budget. 17 tests in all.
 14 mutations: 12 caught; 2 are guards no model here reaches (Hopf
 deduplication, as Delphi's; cycle branches not harvested), recorded in
 CLAUDE.md. Open: `DiagramRun`, the harness and the baselines (step 4).
+
+**Step 4** (this commit). `DiagramRun` in `run.rs` (`run`, `run_until`
+with the caller's stop, `start`/`finish` around the caller's own
+stepping) returning a `RunResult` like the other runs; the harness's
+`diagram` command (`--depth`, `--max-branches n|none`,
+`--max-total-points n|none`, `--max-seconds` on the harness's own clock,
+`--dup-tol`, `--cycles` with `--intervals`/`--coll-points`; the run options
+otherwise; Delphi's exit codes: 0 closed or depth, 1 a budget, "timeBudget"
+for the clock). Both baselines pass (`tests/baselines.rs`,
+`diagram_baselines_match_delphi`): the tree's shape exactly; branches 0,
+1, 2, 4 point for point to 6e-12; branch 3 deliberately different
+(Delphi's jumped onto the trivial branch, the M3 finding; ours on the
+fish-only closed form to 1e-8 into negative fish, ending at the point
+limit: 871 points to Delphi's 306, both closed); branch 5 the same curve
+with a different first step (on fish = 1/p4 to 1e-8, its BP and Hopf by
+location); the cycle branch 197 points within 1.3e-6 as a curve. Found on
+the way: the engine's `initialise` never checks its correction, so a start
+with no equilibrium "started" two one-point branches and the diagram said
+"complete"; the diagram now drops a branch that fails without leaving its
+first point (reason recorded), so that is `Failed` (an engine fix is left
+as a follow-up). Branches the diagram cuts short are marked `userAborted`.
+Tests: 3 new for `DiagramRun` (exit codes and messages, the stop, no
+start), 20 in `tests/diagram.rs`; the harness checked by hand (budget exit
+1, a 0.05 s limit gives timeBudget with the cut cycle branch kept, `none`
+budgets, diagram options refused by the other commands and vice versa). 9
+mutations, all caught. Open: step 5's independent checks (PP2's closed
+forms on every branch, which this step's baseline test already does for
+branches 3 and 5) and step 6's docs.

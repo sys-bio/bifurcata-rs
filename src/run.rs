@@ -8,6 +8,7 @@ use crate::collocation::{PeriodicOrbitCurve, seed_cycle_from_trajectory, start_c
 use crate::newton::{NewtonOptions, NewtonSolver};
 use crate::continuation::{ContinuationEngine, ContinuationOptions, Declined, DefiningSystem};
 use crate::cycle_codim2::{CycleCurveKind, start_cycle_curve};
+use crate::diagram::{Diagram, DiagramOptions, DiagramStatus};
 use crate::equilibrium::EquilibriumCurve;
 use crate::problem::BifurcationProblem;
 use crate::serialise::RunMetadata;
@@ -678,5 +679,85 @@ impl<'a> CycleCurveRun<'a> {
         }
         let declined = declined.borrow().clone();
         Ok(RunResult { branches, meta, declined, switch_failures: Vec::new() })
+    }
+}
+
+/// An automatic bifurcation diagram (M8, `crate::diagram`) as the harness
+/// runs it: the diagram from `u0` both ways, packaged as a `RunResult` like
+/// the other runs (the tree in each branch's `parent_id` and
+/// `origin_bifurcation_id`). Detection is always on: a diagram without it
+/// is a curve.
+///
+/// Exit codes as Delphi's: 0 when the diagram closed or stopped at the depth
+/// asked for (the depth is the question, as a range is); 1 when a budget
+/// or the caller stopped it (partial, not an error); a diagram that would
+/// not start at all is an error (no start).
+pub struct DiagramRun<'a> {
+    pub problem: &'a dyn BifurcationProblem,
+    pub model_name: String,
+    pub model_source: String,
+    /// Every parameter's value; the active one's is the starting value.
+    pub lambda0: Vec<f64>,
+    pub active: usize,
+    /// The starting equilibrium (independent states).
+    pub u0: Vec<f64>,
+    pub options: ContinuationOptions,
+    pub diagram: DiagramOptions,
+}
+
+impl<'a> DiagramRun<'a> {
+    /// The diagram, not yet stepped: for a caller that steps it itself (to
+    /// draw it as it grows), then hands it to [`finish`](Self::finish).
+    pub fn start(&self) -> Result<Diagram<'a>, SolveStatus> {
+        let mut options = self.options.clone();
+        options.detect_bifurcations = true;
+        Diagram::new(self.problem, &self.lambda0, self.active, &self.u0, options, self.diagram.clone())
+    }
+
+    /// The whole diagram, within its budgets.
+    pub fn run(&self) -> Result<RunResult, SolveStatus> {
+        self.run_until(|_| false)
+    }
+
+    /// The diagram, asking `stop` before every step; when it says yes the
+    /// diagram is interrupted (the branch being traced kept). A time limit
+    /// is a `stop` that reads a clock: the library reads none.
+    pub fn run_until(&self, mut stop: impl FnMut(&Diagram<'a>) -> bool) -> Result<RunResult, SolveStatus> {
+        let mut diagram = self.start()?;
+        while diagram.status() == DiagramStatus::Running {
+            if stop(&diagram) {
+                diagram.interrupt();
+                break;
+            }
+            diagram.step();
+        }
+        self.finish(diagram)
+    }
+
+    /// A stopped diagram as a `RunResult`. Cycle branches that would not
+    /// start are reported among the switch failures ("no cycle: ...").
+    pub fn finish(&self, diagram: Diagram<'a>) -> Result<RunResult, SolveStatus> {
+        let status = diagram.status();
+        if status == DiagramStatus::Failed {
+            return Err(SolveStatus::fail(SolveCode::NotConverged, format!("the diagram would not start: {}", diagram.detail())));
+        }
+        let p = self.problem;
+        let meta = RunMetadata {
+            model_name: self.model_name.clone(),
+            model_source: self.model_source.clone(),
+            state_names: (0..p.state_dim()).map(|i| p.state_name(i)).collect(),
+            independent_count: p.state_dim(),
+            active_parameter_names: vec![p.parameter_name(self.active)],
+            active_parameter_indices: vec![self.active],
+            range_lo: self.options.parameter_min,
+            range_hi: self.options.parameter_max,
+            direction: 0,
+            exit_code: if matches!(status, DiagramStatus::Complete | DiagramStatus::DepthReached) { EXIT_OK } else { EXIT_BOUND },
+            message: format!("{}: {}", status.as_str(), diagram.detail()),
+        };
+        let mut switch_failures = diagram.switch_failures().to_vec();
+        switch_failures.extend(diagram.cycle_failures().iter().map(|f| format!("no cycle: {f}")));
+        let declined = diagram.declined();
+        Ok(RunResult { branches: diagram.into_branches(), meta, declined, switch_failures })
     }
 }

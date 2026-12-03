@@ -54,7 +54,7 @@ use crate::collocation::start_cycle_branch_at_hopf;
 use crate::continuation::{ContinuationEngine, ContinuationOptions, Declined, DefiningSystem};
 use crate::equilibrium::EquilibriumCurve;
 use crate::problem::BifurcationProblem;
-use crate::types::{BifurcationKind, Branch, SolveStatus, StepResult};
+use crate::types::{BifurcationKind, Branch, SolveStatus, StepResult, TerminationReason};
 
 /// The diagram's own limits; the continuation's are in `ContinuationOptions`
 /// (`max_points` bounds each equilibrium branch). A count budget of `None` is
@@ -456,7 +456,8 @@ impl<'a> Diagram<'a> {
             // Equilibria left waiting (or one cut short) by an equilibrium budget.
             stop
         } else if self.branches.is_empty() {
-            (DiagramStatus::Failed, "the starting point could not be continued in either direction".to_owned())
+            let why = self.switch_failures.last().map(|f| format!(" ({f})")).unwrap_or_default();
+            (DiagramStatus::Failed, format!("the starting point could not be continued in either direction{why}"))
         } else if self.depth_cut {
             (DiagramStatus::DepthReached, format!("every branch was followed to the depth limit of {}", self.dopts.max_depth))
         } else if self.cycle_cut {
@@ -474,6 +475,30 @@ impl<'a> Diagram<'a> {
         let Some(current) = self.current.take() else { return };
         self.next_bifurcation_id = current.engine.next_bifurcation_id();
         let mut branch = current.engine.into_branch();
+        // A branch that failed without leaving its first point never started:
+        // the engine's initialise judges a start by its tangent alone, so an
+        // uncorrected start (no equilibrium there at all) begins a "branch" of
+        // one point that is not on the curve. Not filed; the reason is kept.
+        if branch.points.len() <= 1 && matches!(branch.termination, TerminationReason::StepTooSmall | TerminationReason::CorrectorFailed) {
+            let what = match (current.cycle, branch.parent_id) {
+                (true, Some(parent)) => format!("the cycle branch from the Hopf point on branch {parent}"),
+                (false, Some(parent)) => format!("the branch from the branch point on branch {parent}"),
+                _ => "a root branch".to_owned(),
+            };
+            let why = format!("{what} did not leave its starting point: {}", branch.termination_detail);
+            if current.cycle {
+                self.cycle_failures.push(why);
+            } else {
+                self.switch_failures.push(why);
+            }
+            return;
+        }
+        // Cut short by the diagram (a point budget, or the caller), not ended
+        // by the continuation: say so rather than leave it "running".
+        if branch.termination == TerminationReason::Running {
+            branch.termination = TerminationReason::UserAborted;
+            branch.termination_detail = "cut short by the diagram: a point budget, or the caller stopping it".to_owned();
+        }
         let p = self.problem;
         branch.state_names = (0..p.state_dim()).map(|i| p.state_name(i)).collect();
         branch.parameter_names = (0..p.parameter_count()).map(|k| p.parameter_name(k)).collect();

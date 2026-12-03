@@ -15,8 +15,9 @@ use bifurcata::continuation::ContinuationOptions;
 use bifurcata::diagram::{Diagram, DiagramOptions, DiagramStatus};
 use bifurcata::matrix::Matrix;
 use bifurcata::problem::BifurcationProblem;
+use bifurcata::run::{DiagramRun, EXIT_BOUND, EXIT_OK};
 use bifurcata::test_problems::{Brusselator, TranscriticalProblem};
-use bifurcata::types::{BifurcationKind, Branch};
+use bifurcata::types::{BifurcationKind, Branch, TerminationReason};
 
 /// du/dt = lambda u - u^3: branches u = 0 and lambda = u^2 (Delphi's
 /// `TPitchforkProblem2`). c11 = c22 = 0 at its branch point.
@@ -196,6 +197,11 @@ fn the_point_budget_is_exact() {
         let held: usize = d.branches().iter().map(|b| b.points.len()).sum();
         assert_eq!(held, budget, "a budget of {budget} points holds exactly that many");
         assert_eq!(d.total_points(), held);
+        // The branch the budget cut is marked so; one that ended exactly at
+        // the budget (the first branch's own length) keeps its own reason.
+        let (last, same) = (d.branches().last().unwrap(), &whole.branches()[d.branches().len() - 1]);
+        let expected = if last.points.len() < same.points.len() { TerminationReason::UserAborted } else { same.termination };
+        assert_eq!(last.termination, expected, "a budget of {budget}: the last branch's termination");
         is_prefix_of(d.branches(), whole.branches());
     }
     // A budget the diagram fits in, with a point to spare.
@@ -235,6 +241,8 @@ fn interrupting_keeps_the_branch_being_traced() {
     assert!(d.current_branch().is_none());
     assert_eq!(d.branches().len(), 2, "the finished root and the one being traced");
     assert_eq!(d.branches()[1].points.len(), seen, "kept as far as it got");
+    assert_eq!(d.branches()[1].termination, TerminationReason::UserAborted, "and marked as cut short, not left running");
+    assert_eq!(d.branches()[0].termination, whole.branches()[0].termination);
     assert_eq!(d.total_points(), target);
     is_prefix_of(d.branches(), whole.branches());
     assert_eq!(d.step(), DiagramStatus::Interrupted, "and stepping does nothing more");
@@ -484,4 +492,106 @@ fn the_depth_limit_outranks_a_cycle_budget() {
     // At depth 2 only the cycle budget is left to report.
     let d = exchange_diagram(DiagramOptions { max_depth: 2, max_cycle_branches: Some(0), ..with_cycles() });
     assert_eq!(d.status(), DiagramStatus::CycleBudget, "{}", d.detail());
+}
+
+// ---- DiagramRun: the diagram as a run, for the harness and the C API ----
+
+fn transcritical_run(dopts: DiagramOptions) -> DiagramRun<'static> {
+    static PROBLEM: TranscriticalProblem = TranscriticalProblem;
+    DiagramRun {
+        problem: &PROBLEM,
+        model_name: "transcritical".to_owned(),
+        model_source: "test".to_owned(),
+        lambda0: vec![-0.5],
+        active: 0,
+        u0: vec![0.0],
+        options: options(),
+        diagram: dopts,
+    }
+}
+
+#[test]
+fn a_diagram_run_reports_how_it_stopped() {
+    // Delphi's exit codes: closed or at the depth asked for is 0; a budget is
+    // 1 (partial, not an error); the message names the status first.
+    let r = transcritical_run(DiagramOptions::default()).run().unwrap();
+    assert_eq!((r.branches.len(), r.meta.exit_code), (4, EXIT_OK));
+    assert!(r.meta.message.starts_with("complete:"), "{}", r.meta.message);
+    assert_eq!(r.meta.direction, 0);
+    assert_eq!(r.branches[2].parent_id, Some(0), "the tree is in the branches");
+    let r = transcritical_run(DiagramOptions { max_depth: 0, ..DiagramOptions::default() }).run().unwrap();
+    assert_eq!(r.meta.exit_code, EXIT_OK, "the depth asked for is the question, not a budget: {}", r.meta.message);
+    assert!(r.meta.message.starts_with("depthReached:"));
+    let r = transcritical_run(DiagramOptions { max_branches: Some(3), ..DiagramOptions::default() }).run().unwrap();
+    assert_eq!((r.branches.len(), r.meta.exit_code), (3, EXIT_BOUND));
+    assert!(r.meta.message.starts_with("branchBudget:"), "{}", r.meta.message);
+    // Detection is on even if the options say otherwise: a diagram without
+    // it is a curve.
+    let mut run = transcritical_run(DiagramOptions::default());
+    run.options.detect_bifurcations = false;
+    assert_eq!(run.run().unwrap().branches.len(), 4);
+}
+
+#[test]
+fn a_diagram_run_stops_when_asked() {
+    // The caller's stop (a clock, in the harness) is asked before every
+    // step; the branch being traced is kept.
+    let whole = transcritical_run(DiagramOptions::default()).run().unwrap();
+    let mut asked = 0;
+    let r = transcritical_run(DiagramOptions::default())
+        .run_until(|d| {
+            asked += 1;
+            d.branches().len() == 1 && d.current_branch().is_some_and(|b| b.points.len() >= 4)
+        })
+        .unwrap();
+    assert!(asked > 4);
+    assert_eq!(r.meta.exit_code, EXIT_BOUND);
+    assert!(r.meta.message.starts_with("interrupted:"), "{}", r.meta.message);
+    assert_eq!(r.branches.len(), 2);
+    assert_eq!(r.branches[1].points.len(), 4, "the branch being traced, as far as it got");
+    assert_eq!(r.branches[0].points.len(), whole.branches[0].points.len());
+}
+
+/// du/dt = 1 + u^2 + lambda^2: no equilibrium anywhere.
+struct NoEquilibrium;
+
+impl BifurcationProblem for NoEquilibrium {
+    fn state_dim(&self) -> usize {
+        1
+    }
+    fn parameter_count(&self) -> usize {
+        1
+    }
+    fn residual(&self, u: &[f64], l: &[f64], r: &mut [f64]) {
+        r[0] = 1.0 + u[0] * u[0] + l[0] * l[0];
+    }
+    fn jacobian(&self, u: &[f64], _l: &[f64], j: &mut Matrix) {
+        *j = Matrix::from_row_major(1, 1, &[2.0 * u[0]]);
+    }
+}
+
+#[test]
+fn a_diagram_that_cannot_start_is_an_error() {
+    let problem = NoEquilibrium;
+    let run = DiagramRun {
+        problem: &problem,
+        model_name: "none".to_owned(),
+        model_source: "test".to_owned(),
+        lambda0: vec![0.0],
+        active: 0,
+        u0: vec![0.0],
+        options: options(),
+        diagram: DiagramOptions::default(),
+    };
+    let r = run.run();
+    let e = r.err().expect("no equilibrium, no diagram");
+    assert!(e.detail.contains("would not start"), "{}", e.detail);
+    // With the engine's reason: its start is judged by the tangent alone, so
+    // each root "started" at a point that is not an equilibrium and failed
+    // at once; neither is filed as a branch.
+    assert!(e.detail.contains("did not leave its starting point"), "{}", e.detail);
+    let mut d = run.start().unwrap();
+    assert_eq!(d.run(), DiagramStatus::Failed);
+    assert!(d.branches().is_empty());
+    assert_eq!(d.switch_failures().len(), 2, "{:?}", d.switch_failures());
 }

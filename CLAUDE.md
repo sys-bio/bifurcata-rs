@@ -110,13 +110,16 @@ sync never breaks its implementation.
   ZH/BT); `CycleRun` a cycle branch (from the first Hopf point on the
   equilibrium branch, or from a trajectory both ways); `CycleCurveRun` a
   bifurcation of cycles in two parameters (a `CycleRun`, the first LPC, PD
-  or NS on it, the curve both ways);
+  or NS on it, the curve both ways); `DiagramRun` an automatic diagram as
+  a `RunResult` (`run`, `run_until` with the caller's stop, or `start` and
+  `finish` around the caller's own stepping);
   `src/models.rs` — the built-in models;
   `src/bin/bifurcata.rs` — the console harness (`run [--switch]`,
   `curve --param2 Q --type fold|hopf [--switch]`, `cycles [--seed
   hopf|trajectory[:x,..]] [--intervals n] [--coll-points m]`,
-  `curve --param2 Q --type lpc|pd|ns` with the `cycles` options, `compare`,
-  `models`),
+  `curve --param2 Q --type lpc|pd|ns` with the `cycles` options, `diagram
+  [--depth n] [--max-branches n|none] [--max-total-points n|none]
+  [--max-seconds s] [--dup-tol x] [--cycles]`, `compare`, `models`),
   which also refuses a model with a hidden conservation law.
 - `src/runspec.rs` — `RunSpec`, the `[bifurcation]` block a model carries in a
   comment (parameter, range, ds, dsMax, maxSteps, plot); the harness and
@@ -568,6 +571,33 @@ sync never breaks its implementation.
   test reaches (mutation-tested): deduplicating Hopf points (as Delphi; no
   model here finds one Hopf point twice) and not harvesting cycle branches
   (they carry no branch-point or Hopf kinds).
+- **`DiagramRun`, `diagram` and the two diagram baselines** (M8 step 4).
+  Exit codes as Delphi's: 0 closed or at the depth asked for, 1 a budget or
+  the caller (`--max-seconds` is the harness's clock, checked between
+  steps, reported as Delphi's "timeBudget"), no start an error. A branch
+  the diagram cuts short is marked `userAborted`, not left "running". **The
+  engine's `initialise` does not check that its start was corrected onto
+  the curve** (it ignores Newton's outcome and judges the start by its
+  tangent alone; Delphi's design), so a start with no equilibrium near it
+  "starts" a branch of one point that is not an equilibrium, which fails at
+  once; `EquilibriumRun` reports that as a continuation failure (exit 2),
+  and the diagram now drops such a branch (recording why), so a diagram
+  with no start is `Failed`, not "complete". Worth fixing in the engine
+  some day (an M8 follow-up). `diag_pp2`: the tree's shape exactly (6
+  branches, every parent and origin kind, origins to 1e-6); branches 0, 1,
+  2, 4 point for point (6e-12); **branch 3 differs on purpose**: Delphi's
+  fish-only branch continued below its crossing at p1 = 0.6 jumped onto
+  the trivial branch (the M3 `ant_pp2_switch` finding), ours stays on it
+  into negative fish, where p1 tends to 0 only asymptotically (1e-9 at fish
+  = -5), so it ends at the 600-point limit: 871 points against Delphi's
+  306, both closed. It is checked on its closed form to 1e-8, except the
+  one point ON the crossing (fish -4.6e-7, 9e-7 off in p1: the residual
+  there is fish times the fish-only factor). Branch 5, the coexistence
+  branch, is the same curve with a different step history (our first step
+  lands on the branch point at 0.8219 and is accepted; Delphi's was halved):
+  its bifurcations by location, its points on fish = 1/p4 to 1e-8.
+  `diagc_pp2`: plus the cycle branch, 197 of Delphi's points within 1.3e-6
+  of ours as a curve in (p1, period).
 
 ## Next session
 
@@ -579,6 +609,12 @@ the 2 `diag*` baselines, eight decisions to settle first (the time budget
 without `Instant`, owned systems for an interruptible diagram among them),
 and an order of work. websim (M5) was a prototype: the focus is the
 library.
+
+Small M8 follow-ups, to fit in where convenient:
+
+- the engine's **`initialise` should fail when its correction does** (it
+  ignores Newton's outcome; see "`DiagramRun`, `diagram` and the two
+  diagram baselines"); would need every start path re-checked.
 
 Small M7 follow-ups, to fit in where convenient:
 

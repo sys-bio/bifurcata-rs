@@ -607,3 +607,133 @@ fn cycle_curve_models_match_the_delphi_baselines() {
     eprintln!("{}", report.join("\n"));
     assert_eq!(failures, 0, "cycle codim-2 baselines that do not match:\n{}", report.join("\n"));
 }
+
+/// The automatic diagram baselines (Delphi `regen.bat`'s `:diagram` and
+/// `:diagramc`, M8 step 4): PP2 from the origin in p1 on [0, 1], depth 3,
+/// without and with cycle branches. The tree's SHAPE first (branch count,
+/// each branch's parent and the kind and place of the bifurcation it came
+/// from), then the numbers:
+///
+/// - branches 0, 1, 2 and 4 point for point, as the equilibrium baselines;
+/// - branch 3, the fish-only branch continued down through its crossing
+///   with the trivial branch at p1 = 0.6, JUMPED onto the trivial branch in
+///   Delphi (the M3 `ant_pp2_switch` finding: Delphi's copy finds the branch
+///   point twice more and the neutral saddle at 0.4 on the trivial branch).
+///   Ours stays on the fish-only curve, into negative fish, where p1 tends
+///   to 0 only asymptotically (1e-9 at fish = -5), so it ends at the point
+///   limit. Checked against the curve's closed form instead;
+/// - branch 5, the coexistence branch from the branch point at 0.8219: the
+///   same curve, but our first step lands on the branch point (within 1e-10)
+///   and is accepted where Delphi's was halved, so the points cannot
+///   coincide. Its bifurcations by location, its points against the closed
+///   form (fish = 1/p4);
+/// - the cycle branch from the Hopf point (with `--cycles`) as a curve in
+///   (p1, period), as the cycle baselines are: ours starts AT the Hopf point.
+#[cfg(feature = "antimony")]
+#[test]
+fn diagram_baselines_match_delphi() {
+    use bifurcata::antimony::AntimonyProblem;
+    use bifurcata::diagram::DiagramOptions;
+    use bifurcata::run::DiagramRun;
+
+    let Some(dir) = baselines_dir() else { return };
+    let models = dir.parent().unwrap().join("GUIApp").join("Win64").join("Debug").join("models");
+    let pick = |r: &LoadedRun, ks: &[usize]| LoadedRun { branches: ks.iter().map(|&k| r.branches[k].clone()).collect(), ..r.clone() };
+    for (file, cycles) in [("diag_pp2.json", false), ("diagc_pp2.json", true)] {
+        let text = std::fs::read_to_string(dir.join(file)).unwrap();
+        let baseline = load_run(&text).unwrap();
+        let problem = AntimonyProblem::parse(&std::fs::read_to_string(models.join("pp2.ant")).unwrap()).unwrap();
+        let active = problem.parameter_index("p1").unwrap();
+        let mut options = ContinuationOptions::default();
+        apply_options_json(&text, &mut options).unwrap();
+        let run = DiagramRun {
+            problem: &problem,
+            model_name: "pp2".to_owned(),
+            model_source: "pp2.ant".to_owned(),
+            lambda0: problem.parameter_values(),
+            active,
+            u0: vec![0.0, 0.0],
+            options: options.clone(),
+            diagram: DiagramOptions { max_depth: 3, follow_cycles: cycles, ..DiagramOptions::default() },
+        }
+        .run()
+        .unwrap_or_else(|e| panic!("{file}: {e}"));
+        assert_eq!(run.meta.exit_code, 0, "{file}: {}", run.meta.message);
+        assert!(run.meta.message.starts_with("complete"), "{file}: the diagram closes, as Delphi's: {}", run.meta.message);
+        let ours = load_run(&run_to_json_string(&run.branches, &run.meta, &options, &SerialiseOptions::default())).unwrap();
+
+        // The shape.
+        assert_eq!(ours.branches.len(), baseline.branches.len(), "{file}: branch count\n    ours:     {}\n    baseline: {}", summary(&ours), summary(&baseline));
+        let origin = |r: &LoadedRun, b: &bifurcata::types::Branch| {
+            b.parent_id.map(|p| {
+                let i = r.branches[p].bifurcations.iter().find(|i| Some(i.id) == b.origin_bifurcation_id).expect("the origin is on the parent");
+                (p, i.kind, i.point.lambda[0])
+            })
+        };
+        for (bo, bb) in ours.branches.iter().zip(&baseline.branches) {
+            match (origin(&ours, bo), origin(&baseline, bb)) {
+                (None, None) => {}
+                (Some((po, ko, lo)), Some((pb, kb, lb))) => {
+                    assert_eq!((po, ko), (pb, kb), "{file}: branch {}'s parent and the kind it came from", bo.id);
+                    assert!((lo - lb).abs() < 1e-6, "{file}: branch {} came from p1 = {lo:.10}, Delphi's from {lb:.10}", bo.id);
+                }
+                (o, b) => panic!("{file}: branch {}: root against child ({o:?}, {b:?})", bo.id),
+            }
+        }
+        // Point for point where both traced the same thing the same way.
+        let same = [0, 1, 2, 4];
+        if let Err(why) = compare_runs(&pick(&ours, &same), &pick(&baseline, &same), &CompareOptions::default()) {
+            panic!("{file}: {why}");
+        }
+        // Branch 5's bifurcations (the branch point back at 0.8219, the Hopf
+        // point at 0.67159) by location, and its points on fish = 1/p4 with
+        // sharks from the fish equation.
+        let locations = CompareOptions { compare_points: false, ..CompareOptions::default() };
+        if let Err(why) = compare_runs(&pick(&ours, &[5]), &pick(&baseline, &[5]), &locations) {
+            panic!("{file}: branch 5: {why}");
+        }
+        let (p2, p3, p4) = (3.0, 5.0, 3.0);
+        let worst = ours.branches[5]
+            .points
+            .iter()
+            .map(|p| {
+                let (f, s, p1) = (p.u[0], p.u[1], p.lambda[0]);
+                let sharks = p2 * (1.0 - f) - p1 * (1.0 - (-p3 * f).exp()) / f;
+                (f - 1.0 / p4).abs().max((s - sharks).abs())
+            })
+            .fold(0.0, f64::max);
+        assert!(worst < 1e-8, "{file}: branch 5 on the coexistence branch's closed form to {worst:.2e}");
+        // Branch 3 on the fish-only branch: sharks = 0, p1 = p2 f (1 - f) /
+        // (1 - exp(-p3 f)), all the way into negative fish. A point ON the
+        // crossing with the trivial branch (fish = 0) belongs to both curves
+        // and is poorly determined along them: the residual there is fish
+        // times the fish-only factor, so the point the step lands on (fish
+        // -4.6e-7) is 9e-7 off in p1 while converged. Those are skipped.
+        let b3 = &ours.branches[3];
+        let off: Vec<f64> = b3
+            .points
+            .iter()
+            .filter(|p| p.u[0].abs() > 1e-5)
+            .map(|p| {
+                let (f, s, p1) = (p.u[0], p.u[1], p.lambda[0]);
+                // exp_m1: near the crossing 1 - exp(-p3 f) cancels.
+                s.abs().max((p1 + p2 * f * (1.0 - f) / (-p3 * f).exp_m1()).abs())
+            })
+            .collect();
+        let worst = off.iter().fold(0.0f64, |m, &e| m.max(e));
+        assert!(off.len() + 2 >= b3.points.len(), "{file}: at most two points of branch 3 at the crossing ({} of {} checked)", off.len(), b3.points.len());
+        assert!(worst < 1e-8, "{file}: branch 3 on the fish-only branch's closed form to {worst:.2e}");
+        assert!(b3.points.last().unwrap().u[0] < -4.0, "{file}: branch 3 stays on it, into negative fish");
+        assert_eq!(b3.bifurcations.len(), 1, "{file}: one branch point on branch 3, the crossing at 0.6 (Delphi's copy, on the trivial branch, found three things)");
+
+        if cycles {
+            // The cycle branch: from the Hopf point on branch 5, as a curve.
+            let k = 6;
+            let (bo, bb) = (&ours.branches[k], &baseline.branches[k]);
+            assert_eq!((bo.points.len(), bo.bifurcations.len()), (bb.points.len(), bb.bifurcations.len()), "{file}: the cycle branch's points (the 200-orbit cap) and bifurcations");
+            let (worst, checked) = period_along(&pick(&ours, &[k]), &pick(&baseline, &[k]));
+            eprintln!("{file}: the cycle branch, {checked} of Delphi's points within {worst:.2e} of ours");
+            assert!(checked > 150 && worst < PERIOD_TOL, "{file}: the cycle branch as a curve in (p1, period): {checked} of Delphi's points within {worst:.2e}");
+        }
+    }
+}

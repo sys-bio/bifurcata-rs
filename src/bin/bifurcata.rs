@@ -12,19 +12,23 @@
 //! bifurcata cycles <model | file.ant> [--param P] [--range lo:hi] [...the run options...]
 //!               [--intervals n] [--coll-points m] [--seed hopf | trajectory[:x,y,...]]
 //!               [--seed-at v] [--seed-settle t] [--seed-search t] [--seed-step h]
+//! bifurcata diagram <model | file.ant> [--param P] [--range lo:hi] [...the run options...]
+//!               [--depth n] [--max-branches n|none] [--max-total-points n|none]
+//!               [--max-seconds s] [--dup-tol x] [--cycles [--intervals n] [--coll-points m]]
 //! bifurcata compare <out.json> <baseline.json> [--tol 1e-6] [--locations-only]
 //! bifurcata models
 //! ```
 //!
-//! Exit codes: 0 completed; 1 stopped at a parameter or state bound (normal);
-//! 2 continuation failed; 3 no starting point; 4 model load error; 5 compare
-//! mismatch.
+//! Exit codes: 0 completed; 1 stopped at a parameter or state bound (normal),
+//! or a diagram stopped by a budget (partial, not an error); 2 continuation
+//! failed; 3 no starting point; 4 model load error; 5 compare mismatch.
 
 use std::process::ExitCode;
 
 use bifurcata::continuation::ContinuationOptions;
 use bifurcata::cycle_codim2::CycleCurveKind;
 use bifurcata::derivatives::find_hidden_conservation;
+use bifurcata::diagram::{DiagramOptions, DiagramStatus};
 use bifurcata::models::{BUILTIN_MODELS, builtin_start_point, create_builtin, find_builtin};
 use bifurcata::problem::BifurcationProblem;
 use bifurcata::run::*;
@@ -39,6 +43,8 @@ fn usage() -> ExitCode {
          bifurcata curve <model> --param P --param2 Q --type lpc|pd|ns [--range lo:hi] [...the run and cycles options...]\n  \
          bifurcata cycles <model> [--param P] [--range lo:hi] [...the run options...] [--intervals n] [--coll-points m]\n                 \
          [--seed hopf|trajectory[:x,y,...]] [--seed-at v] [--seed-settle t] [--seed-search t] [--seed-step h]\n  \
+         bifurcata diagram <model> [--param P] [--range lo:hi] [...the run options...] [--depth n] [--max-branches n|none]\n                  \
+         [--max-total-points n|none] [--max-seconds s] [--dup-tol x] [--cycles [--intervals n] [--coll-points m]]\n  \
          bifurcata compare <out.json> <baseline.json> [--tol 1e-6] [--locations-only]\n  bifurcata models"
     );
     ExitCode::from(EXIT_USAGE as u8)
@@ -54,6 +60,7 @@ fn main() -> ExitCode {
         Some("run") => run_command(&args[1..]),
         Some("curve") => curve_command(&args[1..]),
         Some("cycles") => cycles_command(&args[1..]),
+        Some("diagram") => diagram_command(&args[1..]),
         Some("compare") => compare_command(&args[1..]),
         Some("models") => {
             for m in &BUILTIN_MODELS {
@@ -202,6 +209,14 @@ struct RunArgs {
     seed: CycleSeed,
     /// Set when any of the `cycles`-only options is given.
     cycle_options: bool,
+    /// Set when a `--seed` option is given (`cycles` and the curves of
+    /// cycles only; a diagram starts its cycles at Hopf points).
+    seed_options: bool,
+    /// `diagram` only: its options, the wall-clock limit (0 for none), and
+    /// whether any was given.
+    dopts: DiagramOptions,
+    max_seconds: f64,
+    diagram_options: bool,
 }
 
 fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
@@ -225,6 +240,10 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
         coll_points: 4,
         seed: CycleSeed::Hopf,
         cycle_options: false,
+        seed_options: false,
+        dopts: DiagramOptions::default(),
+        max_seconds: 120.0,
+        diagram_options: false,
     };
     // The trajectory settings, kept apart until the route is known.
     let (mut seed_at, mut seed_start, mut trajectory) = (None, None, false);
@@ -243,6 +262,24 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
         if args[i].starts_with("--seed") || args[i] == "--intervals" || args[i] == "--coll-points" {
             a.cycle_options = true;
         }
+        if args[i].starts_with("--seed") {
+            a.seed_options = true;
+        }
+        if ["--depth", "--max-branches", "--max-total-points", "--max-seconds", "--dup-tol", "--cycles"].contains(&args[i].as_str()) {
+            a.diagram_options = true;
+        }
+        // A count budget: a number, or "none" (a negative number too, as
+        // Delphi's) for no limit.
+        let budget = |v: String, what: &str| -> Result<Option<usize>, String> {
+            match v.trim() {
+                "none" => Ok(None),
+                t => match t.parse::<i64>() {
+                    Ok(n) if n < 0 => Ok(None),
+                    Ok(n) => Ok(Some(n as usize)),
+                    Err(_) => Err(format!("{what} expects a count or \"none\"")),
+                },
+            }
+        };
         match args[i].as_str() {
             "--param" => a.param = Some(value(&mut i, "--param")?),
             "--param2" => a.param2 = Some(value(&mut i, "--param2")?),
@@ -296,6 +333,12 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
             "--seed-settle" => seed_times.0 = number(value(&mut i, "--seed-settle")?, "--seed-settle")?,
             "--seed-search" => seed_times.1 = number(value(&mut i, "--seed-search")?, "--seed-search")?,
             "--seed-step" => seed_times.2 = number(value(&mut i, "--seed-step")?, "--seed-step")?,
+            "--depth" => a.dopts.max_depth = value(&mut i, "--depth")?.trim().parse().map_err(|_| "--depth: bad number")?,
+            "--max-branches" => a.dopts.max_branches = budget(value(&mut i, "--max-branches")?, "--max-branches")?,
+            "--max-total-points" => a.dopts.max_total_points = budget(value(&mut i, "--max-total-points")?, "--max-total-points")?,
+            "--max-seconds" => a.max_seconds = number(value(&mut i, "--max-seconds")?, "--max-seconds")?,
+            "--dup-tol" => a.dopts.duplicate_tolerance = number(value(&mut i, "--dup-tol")?, "--dup-tol")?,
+            "--cycles" => a.dopts.follow_cycles = true,
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
             s if a.model.is_empty() => a.model = s.to_owned(),
             s => return Err(format!("unexpected argument {s}")),
@@ -411,12 +454,21 @@ fn parameter_index(problem: &dyn BifurcationProblem, name: &str) -> Option<usize
     (0..problem.parameter_count()).find(|&k| problem.parameter_name(k) == name)
 }
 
+/// The diagram options belong to `diagram` only.
+fn refuse_diagram_options(a: &RunArgs) -> bool {
+    if a.diagram_options {
+        eprintln!("--depth, --max-branches, --max-total-points, --max-seconds, --dup-tol and --cycles belong to `diagram`");
+    }
+    a.diagram_options
+}
+
 fn run_command(args: &[String]) -> ExitCode {
     let a = match parse_run_args(args) {
         Ok(a) if a.cycle_options => {
             eprintln!("--intervals, --coll-points and the --seed options belong to `cycles`");
             return usage();
         }
+        Ok(a) if refuse_diagram_options(&a) => return usage(),
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}");
@@ -449,6 +501,7 @@ fn run_command(args: &[String]) -> ExitCode {
 
 fn curve_command(args: &[String]) -> ExitCode {
     let a = match parse_run_args(args) {
+        Ok(a) if refuse_diagram_options(&a) => return usage(),
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}");
@@ -526,6 +579,7 @@ fn cycles_command(args: &[String]) -> ExitCode {
             eprintln!("--switch, --param2 and --type do not apply to `cycles`");
             return usage();
         }
+        Ok(a) if refuse_diagram_options(&a) => return usage(),
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}");
@@ -649,6 +703,87 @@ fn cycle_curve_command(a: RunArgs, kind: CycleCurveKind) -> ExitCode {
         }
     };
     emit(&a, &p, &result, Some((second, param2)), &format!(" {} curve,", kind.as_str()))
+}
+
+/// `diagram`: the automatic bifurcation diagram (M8). `--max-points` bounds
+/// each equilibrium branch; the budgets bound the whole; `--max-seconds` is
+/// the harness's own clock (the library reads none), checked between steps,
+/// and reported as Delphi's "timeBudget". Exit 1 means a budget stopped it.
+fn diagram_command(args: &[String]) -> ExitCode {
+    let a = match parse_run_args(args) {
+        Ok(a) if a.switch || a.param2.is_some() || a.curve_type.is_some() || a.seed_options || a.direction != 0 => {
+            eprintln!("--switch, --param2, --type, --direction and the --seed options do not apply to `diagram` (it switches at every branch point, both ways; its cycles start at Hopf points)");
+            return usage();
+        }
+        Ok(a) if (a.intervals != 20 || a.coll_points != 4) && !a.dopts.follow_cycles => {
+            eprintln!("--intervals and --coll-points size the cycle branches: they need --cycles");
+            return usage();
+        }
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            return usage();
+        }
+    };
+    let p = match prepare(&a) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    let mut dopts = a.dopts.clone();
+    dopts.cycle_intervals = a.intervals;
+    dopts.cycle_coll_points = a.coll_points;
+    let run = DiagramRun {
+        problem: p.model.problem.as_ref(),
+        model_name: p.model.name.clone(),
+        model_source: p.model.source.clone(),
+        lambda0: p.lambda0.clone(),
+        active: p.active,
+        u0: p.u0.clone(),
+        options: p.options.clone(),
+        diagram: dopts,
+    };
+    let mut diagram = match run.start() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("the diagram would not start: {e}");
+            return exit(EXIT_NO_START);
+        }
+    };
+    let clock = std::time::Instant::now();
+    let mut out_of_time = false;
+    while diagram.status() == DiagramStatus::Running {
+        if a.max_seconds > 0.0 && clock.elapsed().as_secs_f64() >= a.max_seconds {
+            diagram.interrupt();
+            out_of_time = true;
+            break;
+        }
+        diagram.step();
+    }
+    let seconds = clock.elapsed().as_secs_f64();
+    let stats = format!(
+        "  {} branches ({} of cycles), {} equilibrium points, {} orbits, deepest {}, {} duplicate(s) skipped, {:.2} s",
+        diagram.branches().len(),
+        diagram.cycle_branch_ids().len(),
+        diagram.total_points(),
+        diagram.cycle_points(),
+        diagram.deepest_reached(),
+        diagram.duplicates_skipped(),
+        seconds
+    );
+    let mut result = match run.finish(diagram) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{}", e.detail);
+            return exit(EXIT_NO_START);
+        }
+    };
+    if out_of_time {
+        result.meta.message = format!("timeBudget: the time budget of {} s was reached", a.max_seconds);
+    }
+    if !a.quiet {
+        eprintln!("{stats}");
+    }
+    emit(&a, &p, &result, None, " diagram,")
 }
 
 /// Write the run (JSON or CSV, to a file or stdout), then a human-readable
