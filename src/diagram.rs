@@ -24,10 +24,15 @@
 //! that can stop a run at any moment, every branch at depth 1 is traced
 //! before any at depth 2, instead of the whole budget going down one arm.
 //!
-//! **Budgets are counts** (depth, branches, points): checked between
-//! branches, so a branch once started runs to its own end (`max_points`
-//! bounds it). Time is the caller's, who steps the diagram and can stop when
-//! it likes: the library reads no clock (wasm has none it can use).
+//! **Budgets are counts** (depth, branches, points). The branch budget is
+//! checked between branches: a branch once started runs to its own end
+//! (`max_points` bounds it). The point budget is exact: the diagram never
+//! holds more points than it allows, so the branch that reaches it is cut
+//! there and kept (Delphi counted finished branches only, so the branch being
+//! traced could overshoot by up to `max_points`). Time is the caller's, who
+//! steps the diagram and can stop when it likes, or call
+//! [`Diagram::interrupt`] to keep the branch being traced: the library reads
+//! no clock (wasm has none it can use).
 
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -74,6 +79,8 @@ pub enum DiagramStatus {
     DepthReached,
     BranchBudget,
     PointBudget,
+    /// The caller stopped it ([`Diagram::interrupt`]), for a time limit, say.
+    Interrupted,
     /// The root branch would not start in either direction.
     Failed,
 }
@@ -86,14 +93,15 @@ impl DiagramStatus {
             DiagramStatus::DepthReached => "depthReached",
             DiagramStatus::BranchBudget => "branchBudget",
             DiagramStatus::PointBudget => "pointBudget",
+            DiagramStatus::Interrupted => "interrupted",
             DiagramStatus::Failed => "failed",
         }
     }
 
-    /// A budget or the depth limit stopped it: the diagram is partial (the
-    /// harness's exit 1, a bound, not an error).
+    /// A budget, the depth limit or the caller stopped it: the diagram is
+    /// partial (the harness's exit 1, a bound, not an error).
     pub fn is_partial(self) -> bool {
-        matches!(self, DiagramStatus::DepthReached | DiagramStatus::BranchBudget | DiagramStatus::PointBudget)
+        matches!(self, DiagramStatus::DepthReached | DiagramStatus::BranchBudget | DiagramStatus::PointBudget | DiagramStatus::Interrupted)
     }
 }
 
@@ -184,14 +192,43 @@ impl<'a> Diagram<'a> {
         if self.status != DiagramStatus::Running {
             return self.status;
         }
-        let Some(current) = self.current.as_mut() else {
+        if self.current.is_none() {
             self.start_next_task();
             return self.status;
-        };
+        }
+        // Checked before stepping, so the branch that reaches the budget (its
+        // first point included) stops exactly there.
+        if let Some(max) = self.dopts.max_total_points
+            && self.total_points + self.current_points() >= max
+        {
+            self.finish_current_branch();
+            self.status = DiagramStatus::PointBudget;
+            self.detail = format!("the point budget of {max} was reached (the last branch was cut short there)");
+            return self.status;
+        }
+        let current = self.current.as_mut().unwrap();
         if current.engine.step() != StepResult::Ok {
             self.finish_current_branch();
         }
         self.status
+    }
+
+    /// Stop now, keeping the branch being traced as far as it got (a time
+    /// limit is the caller's: step, look at the clock, interrupt). Nothing
+    /// more is started; the status is `Interrupted` unless the diagram had
+    /// already stopped.
+    pub fn interrupt(&mut self) {
+        if self.status != DiagramStatus::Running {
+            return;
+        }
+        self.finish_current_branch();
+        self.status = DiagramStatus::Interrupted;
+        self.detail = "the caller stopped it".to_owned();
+    }
+
+    /// Points on the branch being traced.
+    fn current_points(&self) -> usize {
+        self.current.as_ref().map_or(0, |c| c.engine.branch().points.len())
     }
 
     /// Step to the end.
@@ -221,8 +258,15 @@ impl<'a> Diagram<'a> {
         &self.detail
     }
 
+    /// Points on the finished branches.
     pub fn total_points(&self) -> usize {
         self.total_points
+    }
+
+    /// Branches waiting to be traced (two per branch point switched at,
+    /// one per direction).
+    pub fn queued(&self) -> usize {
+        self.queue.len()
     }
 
     pub fn deepest_reached(&self) -> usize {

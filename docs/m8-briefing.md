@@ -176,7 +176,7 @@ One entry per step, written when the step ends: what was done, what it was
 checked against (with the numbers), and what was left open. The detail of
 each finding is in `CLAUDE.md` ("Numerical facts") and the step's commit.
 
-**Step 1** (this commit). `src/diagram.rs`: `Diagram` with a breadth-first
+**Step 1** (commit 5159ee3). `src/diagram.rs`: `Diagram` with a breadth-first
 queue of tasks, `step()` one continuation step at a time, `run()`,
 `branches()`, `current_branch()`; `DiagramOptions` (depth, branch and point
 budgets, duplicate tolerance, switch step); duplicate detection on the
@@ -191,3 +191,20 @@ gives the same tree as running, the depth limit is exact. One deviation
 from Delphi, found by the depth test: a branch point already explored at
 the depth limit no longer makes a closed diagram report "depth reached". 9
 mutations, all caught. Open: budgets (step 2), cycles (step 3).
+
+**Step 2** (this commit). Budgets and status. The branch budget exact (a
+budget of 3 on the transcritical's tree of four: 3 branches, the fourth
+left queued, the third run to its own end; 4 fits and reports Complete;
+0 gives no branches and BranchBudget, not Failed). The point budget made
+EXACT, a deviation from Delphi (which counted finished branches only, so
+the branch being traced overshot): budgets of 1, 5, the first branch's
+length, one and seven past it, and one short of the whole all hold exactly
+that many points, every branch a prefix of the unbounded run's; one to
+spare reports Complete. `interrupt()` for the caller's time limit: keeps
+the branch being traced as far as it got, nothing more starts, a stopped
+diagram's status is left alone; new status `Interrupted` (partial).
+`queued()` for a front end's progress display. No budget at all (None)
+stops only at the depth limit. Tests (`tests/diagram.rs`, 4 new, 10 in
+all): Delphi's suite 4 (its depth half was already in step 1). 10
+mutations, all caught. Open: cycles (step 3); the harness's
+`--max-seconds` (step 4).

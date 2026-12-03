@@ -97,7 +97,8 @@ sync never breaks its implementation.
   time, `current_branch()` for drawing as it grows), `DiagramOptions` (count
   budgets only: the library reads no clock), duplicate detection on the
   branch points switched at. Engines own their systems as
-  `Rc<dyn DefiningSystem>`.
+  `Rc<dyn DefiningSystem>`. `interrupt()` stops it keeping the branch
+  being traced (a time limit is the caller's).
 - `src/serialise.rs` — `bifurcata/1` JSON (write, load), settings files, CSV,
   the comparator.
 - `src/run.rs` — an equilibrium run as the harness does it (both directions,
@@ -532,6 +533,18 @@ sync never breaks its implementation.
   transcritical at depth 1 (whose children only rediscover the origin) was
   "cut short" though closed; ours notes the limit only for a NEW branch
   point there.
+- **The diagram's budgets** (M8 step 2). The branch budget is exact
+  (Delphi's test asked for "at most 3"), checked before a task is popped,
+  so the branch left over stays queued (`queued()`). The POINT budget is
+  exact too, a deviation: Delphi counted finished branches only, so the
+  branch being traced could overshoot by up to `max_points`; ours checks
+  finished plus current before every step, cuts the branch that reaches it
+  and keeps it (a prefix of the whole branch, point for point). Reaching
+  the budget exactly counts as reached, even if the branch would have ended
+  there. `Some(0)` stops before anything starts (status the budget's, not
+  Failed). Time is not in the library: `interrupt()` files the branch being
+  traced and reports `Interrupted` (wire "interrupted"; the harness will
+  map its `--max-seconds` onto it in step 4).
 
 ## Next session
 
