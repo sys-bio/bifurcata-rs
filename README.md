@@ -463,3 +463,7 @@ The plan and its milestone table are in websim's
 | M6 | Periodic orbits: collocation, cycle branches, Floquet multipliers, bifurcations of cycles | Done |
 | M7 | Bifurcations of cycles in two parameters, their codimension-2 points, the cycles' normal-form coefficients | Done |
 | M8 | Automatic bifurcation diagrams | Next |
+
+## License
+
+MIT. See [LICENSE](LICENSE).
